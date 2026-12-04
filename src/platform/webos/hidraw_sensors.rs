@@ -74,7 +74,7 @@ pub fn has_touchpad_node(uniq: Option<&str>) -> bool {
 }
 
 /// The name suffixes `hid-playstation` gives a pad's motion and touchpad nodes. Matched with
-/// their case: the TV's own remote has a "TouchPad" node, with no `Uniq` either.
+/// their case: the TV's own remote has a `TouchPad` node, with no `Uniq` either.
 const MOTION_NODE: &str = "Motion Sensors\"";
 const TOUCHPAD_NODE: &str = "Touchpad\"";
 
