@@ -204,9 +204,20 @@ pub(super) struct V2 {
     get_render_buffer_length: unsafe extern "C" fn(*mut c_int) -> c_int,
     audio_play: unsafe extern "C" fn(*mut c_void, c_uint, c_longlong) -> c_int,
     set_hdr_info: unsafe extern "C" fn(HdrInfo) -> c_int,
+    /// `NDL_DirectVideoSetFrameDropThreshold`. Optional: older firmware may lack it, and the
+    /// stream works without it.
+    set_frame_drop_threshold: Option<unsafe extern "C" fn(c_int) -> c_int>,
 }
 
 impl V2 {
+    /// Render-queue depth at which the pipeline drops frames. NDL writes it into the load request
+    /// (`esInfo.videoRenderQueueThreshold`, the sink's cloud-gaming threshold), so it only takes
+    /// effect when set before [`Self::load`]. `None` when the library lacks the call.
+    pub(super) fn set_frame_drop_threshold(&self, frames: c_int) -> Option<c_int> {
+        // SAFETY: one integer by value; no pointers.
+        self.set_frame_drop_threshold.map(|f| unsafe { f(frames) })
+    }
+
     /// `NDL_DirectMediaLoad`. Success here is only "request accepted" — see [`super::v2`] for what
     /// still has to be waited out.
     pub(super) fn load(&self, info: &mut DataInfo, on_state: LoadStateCallback) -> Result<()> {
@@ -363,6 +374,9 @@ pub(super) fn v2() -> Result<&'static V2> {
             get_render_buffer_length: lib.sym(c"NDL_DirectVideoGetRenderBufferLength")?,
             audio_play: lib.sym(c"NDL_DirectAudioPlay")?,
             set_hdr_info: lib.sym(c"NDL_DirectVideoSetHDRInfo")?,
+            set_frame_drop_threshold: lib
+                .sym::<unsafe extern "C" fn(c_int) -> c_int>(c"NDL_DirectVideoSetFrameDropThreshold")
+                .ok(),
         })
     })
 }
