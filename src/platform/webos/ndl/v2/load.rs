@@ -18,6 +18,10 @@ use super::super::{
 use super::plane::{plane_config, silence, PRIME_LEAD, PRIME_PACKET_MS, PRIME_RETRY};
 use super::NdlVideo;
 
+/// Holds the NDL render-queue threshold (frames) to set before each load; see `ffi::V2`.
+const NDL_DROP_THRESHOLD_FILE: &str =
+    "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/ndl_drop_threshold";
+
 /// How long past the `NDL_DirectMediaLoad` CALL [`NdlVideo::ensure_loaded`] holds frames while
 /// `LOADCOMPLETED` is missing.
 ///
@@ -111,6 +115,15 @@ impl NdlVideo {
             },
         };
         arm_load();
+        // Experimental render-queue threshold, read from a file next to the app so it can be
+        // tried without a rebuild; no file keeps NDL's default cushion. Must precede the load.
+        if let Some(frames) = std::fs::read_to_string(NDL_DROP_THRESHOLD_FILE)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            let ret = fns.set_frame_drop_threshold(frames);
+            tracing::info!("NDL frame drop threshold {frames} -> {ret:?}");
+        }
         // Call time is origin of NDL's PTS domain; see [`Self::load_instant`].
         let load_instant = Instant::now();
         fns.load(&mut info, Some(super::super::on_load_state))?;
