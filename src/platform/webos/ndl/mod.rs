@@ -40,9 +40,9 @@ use super::device::{self, NdlGeneration};
 // Polled, not blocked on: every wait here is for a callback on NDL's own thread.
 use super::poll_until;
 
+pub use v2::dump as stream_dump;
 #[cfg(test)]
 pub use v2::OPUS_51_SILENCE;
-pub use v2::dump as stream_dump;
 pub use v2::{NdlVideo, OPUS_51_LAYOUT};
 
 /// `NDL_VIDEO_TYPE` values this client can request (matches the codec the host's
