@@ -30,6 +30,10 @@ pub(super) const TICK_BUDGET: Duration = Duration::from_millis(16);
 /// the next frame.
 const IDLE_FRAME_STEP: Duration = Duration::from_millis(16);
 
+/// Set once the launch-time `autoconnect` has been tried, so returning to the console after the
+/// stream ends does not dial again.
+static AUTOCONNECT_DONE: AtomicBool = AtomicBool::new(false);
+
 /// Run the shell until it commits a launch or asks to leave.
 pub(super) fn run(
     window: &sdl3::video::Window,
@@ -143,6 +147,38 @@ pub(super) fn run(
     // A connect that landed, held while the shell keeps animating until its first frame
     // reaches NDL: leaving now would freeze the Connecting card for the whole wait.
     let mut reveal: Option<Reveal> = None;
+
+    // Test bench: `{"autoconnect":true}` in the launch params dials the last-used host once per
+    // process, as if its tile had been pressed, so a PC script can start streams unattended.
+    if crate::logger::autoconnect() && !AUTOCONNECT_DONE.swap(true, Ordering::Relaxed) {
+        let state = store.snapshot();
+        let known = state
+            .last_host_key
+            .as_deref()
+            .and_then(|key| shared::find_known(&state.known_hosts, key))
+            .map(|i| &state.known_hosts[i]);
+        match known {
+            Some(h) => {
+                let want = Launch {
+                    addr: h.addr.clone(),
+                    port: h.port,
+                    fp_hex: h.fp_hex.clone(),
+                    launch: None,
+                    preset: None,
+                    profile: None,
+                };
+                match start_launch(&store, identity, game_controller, want) {
+                    Ok(started) => {
+                        tracing::info!("console: autoconnect to {}:{}", h.addr, h.port);
+                        console.session_phase(SessionPhase::Connecting);
+                        connect = Some(started);
+                    }
+                    Err(e) => tracing::warn!("console: autoconnect refused: {e:#}"),
+                }
+            }
+            None => tracing::warn!("console: autoconnect asked but no last-used host"),
+        }
+    }
 
     let outcome = 'ui: loop {
         let frame_start = Instant::now();

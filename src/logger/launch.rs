@@ -13,6 +13,8 @@ struct LaunchParams {
     /// Forces `device::sdk_version`, so a modern TV can exercise the NDL v1 path
     /// (`task deploy WEBOS_SDK=...`).
     webos_sdk: Option<String>,
+    /// Connect to the last-used host as soon as the console is up (test bench; once per process).
+    autoconnect: Option<bool>,
 }
 
 /// Cache launch params once; argv doesn't change over process lifetime.
@@ -52,4 +54,9 @@ pub(super) fn launch_level() -> Option<Level> {
 /// Launch-time override for the detected webOS SDK version; `None` leaves detection untouched.
 pub fn webos_sdk_override() -> Option<&'static str> {
     launch_params().webos_sdk.as_deref().filter(|s| !s.is_empty())
+}
+
+/// Launch-time `autoconnect`: dial the last-used host without a press (test bench).
+pub fn autoconnect() -> bool {
+    launch_params().autoconnect.unwrap_or(false)
 }
