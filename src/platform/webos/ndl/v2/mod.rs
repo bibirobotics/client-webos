@@ -15,6 +15,7 @@ use crate::core::media::{AudioPlane, MediaClock, VideoSink, VideoSinkCaps};
 
 use super::{arm_load, ffi, lock_ffi, mark_frame_fed_logged, LOAD_COMPLETED};
 
+mod dump;
 mod load;
 mod plane;
 
@@ -137,6 +138,7 @@ impl NdlVideo {
     /// to sync video and offloaded audio.
     pub fn play(&self, au: &[u8], pts_ns: u64) -> Result<()> {
         self.ensure_loaded()?;
+        let arrived_ns = dump::now_ns();
         let pts_ms = (pts_ns / 1_000_000) as i64;
         let first_frame = {
             let _ffi = lock_ffi();
@@ -149,6 +151,8 @@ impl NdlVideo {
             fed?;
             mark_frame_fed_logged("NDL", self.load_instant)
         };
+        // Bench dump (off unless `dump_stream` exists); outside the FFI guard, which the depth query takes.
+        dump::record(au, pts_ns, arrived_ns, || self.render_buffer_length());
         // Outside the FFI guard — `replay_pending_hdr` takes it again, and it isn't reentrant.
         if first_frame {
             self.replay_pending_hdr();
