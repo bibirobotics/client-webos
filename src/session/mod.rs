@@ -29,4 +29,5 @@ mod timeline;
 
 pub use connect::{connect, ConnectAttempt, ConnectParams, Connected};
 pub use pump::{join_audio_feed, spawn_audio_feed};
+pub use stage::BLACK_FRAMES;
 pub use stats::StreamStats;

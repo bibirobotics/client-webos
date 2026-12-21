@@ -138,7 +138,18 @@ impl VideoPump {
             self.on_frame(&frame);
         }
         while !stop.load(Ordering::Relaxed) {
-            match self.client.next_frame(FRAME_WAIT) {
+            // Bench black-frame insertion: the wait ends when the black picture is due.
+            let mut wait = FRAME_WAIT;
+            if let Some(at) = self.stage.black_due() {
+                let left = at.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    self.stage.feed_black();
+                } else {
+                    wait = left.min(FRAME_WAIT);
+                }
+            }
+            let timed = wait < FRAME_WAIT;
+            match self.client.next_frame(wait) {
                 // This load decodes one format; the stream loop reloads NDL for the next one.
                 Ok(frame) if frame.new_format.is_some() => {
                     tracing::info!("video pump ending: the host changed the stream format");
@@ -146,6 +157,8 @@ impl VideoPump {
                     break;
                 }
                 Ok(frame) => self.on_frame(&frame),
+                // Woken for a black picture, not idle: the next turn feeds it.
+                Err(PunktfunkError::NoFrame) if timed => {}
                 // The SAME heartbeat as the frame path, not a second consumer of the tick: this
                 // arm used to swallow the fire and print only the idle line, so an idle stretch
                 // published nothing and left the cadence window accumulating across it — the next

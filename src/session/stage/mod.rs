@@ -18,11 +18,15 @@ use crate::core::media::{AudioPlane, VideoSink, VideoSinkCaps};
 use crate::session::timeline::{ms, CadenceTrace, Pacing, PacingHealth};
 use crate::session::StreamStats;
 
+mod black_frame;
 mod parts;
 mod poc_bridge;
 mod recovery;
 mod timing;
 
+pub use black_frame::BLACK_FRAMES;
+
+use black_frame::BlackFrames;
 use parts::{AuParts, PartStep};
 use poc_bridge::PocBridge;
 use recovery::{HoldGate, Recovery};
@@ -133,6 +137,16 @@ pub struct VideoStage {
     frames: u64,
     /// HEVC only: what an anchor needs fed ahead of it after a long hold.
     poc_bridge: Option<PocBridge>,
+    /// HEVC only, bench: the black picture that may follow the last one (`black_frame`).
+    black: Option<BlackFrames>,
+    /// When the black picture after the last one is due; a delivery before then cancels it.
+    black_at: Option<Instant>,
+    /// The last picture's stamp, which the black picture after it follows.
+    black_base_ns: u64,
+    /// One stream interval: the black picture's delay after the picture it follows.
+    stream_interval: Duration,
+    /// Black pictures fed this session, for the log.
+    blacks: u64,
 }
 
 impl VideoStage {
@@ -170,6 +184,11 @@ impl VideoStage {
             parts_fed: 0,
             frames: 0,
             poc_bridge: cfg.hevc.then(PocBridge::default),
+            black: cfg.hevc.then(BlackFrames::default),
+            black_at: None,
+            black_base_ns: 0,
+            stream_interval: Duration::from_nanos(1_000_000_000 / u64::from(stream_hz)),
+            blacks: 0,
         }
     }
 
@@ -233,6 +252,7 @@ impl VideoStage {
     pub fn set_stream_hz(&mut self, stream_hz: u32, audio_rides_plane: bool) {
         let stream_hz = stream_hz.max(1);
         self.pacing.set_source_interval(1_000_000_000 / u64::from(stream_hz));
+        self.stream_interval = Duration::from_nanos(1_000_000_000 / u64::from(stream_hz));
         tracing::info!(stream_hz, "video presentation re-paced");
         let lead = crate::session::timeline::smooth_cushion_ms(stream_hz, self.priority);
         if let Some(plane) = self.audio_plane.as_deref().filter(|_| audio_rides_plane) {
@@ -331,7 +351,37 @@ impl VideoStage {
         self.au_base_ns = None;
     }
 
+    /// When a black picture is due (bench black-frame insertion), for the pump's wait.
+    pub fn black_due(&self) -> Option<Instant> {
+        self.black_at
+    }
+
+    /// Feeds the black picture that follows the last one — see `black_frame`.
+    pub fn feed_black(&mut self) {
+        self.black_at = None;
+        if self.holding() || self.sink.is_dead() {
+            return;
+        }
+        let Some(picture) = self.black.as_ref().and_then(BlackFrames::picture) else {
+            return;
+        };
+        // Half an interval on: after the picture it follows, ahead of the next one.
+        let stamp = self.black_base_ns + u64::try_from(self.stream_interval.as_nanos() / 2).unwrap_or(0);
+        match self.sink.feed(&picture, stamp) {
+            Ok(()) => {
+                self.blacks += 1;
+                if self.blacks == 1 {
+                    tracing::info!(bytes = picture.len(), "black frames: the first one fed");
+                }
+            }
+            Err(e) => tracing::warn!("black frame refused: {e:#}"),
+        }
+    }
+
     fn feed(&mut self, au: &[u8], pts_ns: u64, flags: FrameFlags) -> SinkResult {
+        // A delivery before the black picture was due takes its slot: the stream runs at the
+        // panel's rate, and there is no refresh to blank.
+        self.black_at = None;
         // Check before gate; otherwise hold re-decides this on every frame.
         if self.sink.is_dead() {
             return SinkResult::Dead;
@@ -375,10 +425,22 @@ impl VideoStage {
         };
 
         match play_result {
-            Ok(()) if flags.partial => SinkResult::Presented { decode_us: None },
+            Ok(()) if flags.partial => {
+                if let Some(black) = &mut self.black {
+                    black.note_fed(au);
+                }
+                SinkResult::Presented { decode_us: None }
+            }
             Ok(()) => {
                 if let Some(bridge) = &mut self.poc_bridge {
                     bridge.note_fed(au, flags.index);
+                }
+                if let Some(black) = &mut self.black {
+                    black.note_fed(au);
+                    if black_frame::armed() {
+                        self.black_at = Some(Instant::now() + self.stream_interval);
+                        self.black_base_ns = base_ns;
+                    }
                 }
                 // Clock read is per-picture vDSO; guarded by timing gate.
                 if self.timing.timed() {

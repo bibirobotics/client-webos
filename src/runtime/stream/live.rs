@@ -348,7 +348,7 @@ impl Stream {
         // Unconditional so both feedback planes keep draining with no pad attached.
         cx.connected.pump_feedback_once(cx.pads);
         // Skipped while the dialog owns the canvas.
-        self.hud.draw(cx, &mut self.ring, &mut self.bfi, dialog_shown);
+        self.hud.draw(cx, &mut self.ring, dialog_shown);
         self.ended(cx)
     }
 
