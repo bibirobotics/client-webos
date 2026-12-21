@@ -240,32 +240,23 @@ impl Hud {
         let log_rows = &mut self.log_rows;
         let notif_frame = if notif_active { self.notif.frame() } else { None };
         let clear = if bfi_on { bfi.next_clear() } else { overlay::TRANSPARENT };
-        let frame = overlay::frame_synced(
-            cx.gl,
-            cx.window,
-            cx.fonts,
-            cx.ui,
-            cx.display,
-            clear,
-            bfi_on,
-            |f| {
-                if let Some(alpha) = stats_alpha {
-                    overlay::stats(f, lines, &stats_hint(tier), alpha, corner, scale);
-                }
-                if let Some(lines) = log_lines {
-                    overlay::log(f, log_rows, lines);
-                }
-                if let Some((text, alpha)) = notif_frame {
-                    overlay::toast(f, text, alpha);
-                }
-                if let Some((text, alpha)) = &exit_hint {
-                    overlay::exit_hint(f, text, *alpha);
-                }
-                if ring_visible {
-                    ring.render(f.canvas, f.ui, f.w as u32, f.h as u32, f.k, f.fonts, ring_dt);
-                }
-            },
-        );
+        let frame = overlay::frame_synced(cx.gl, cx.window, cx.fonts, cx.ui, cx.display, clear, bfi_on, |f| {
+            if let Some(alpha) = stats_alpha {
+                overlay::stats(f, lines, &stats_hint(tier), alpha, corner, scale);
+            }
+            if let Some(lines) = log_lines {
+                overlay::log(f, log_rows, lines);
+            }
+            if let Some((text, alpha)) = notif_frame {
+                overlay::toast(f, text, alpha);
+            }
+            if let Some((text, alpha)) = &exit_hint {
+                overlay::exit_hint(f, text, *alpha);
+            }
+            if ring_visible {
+                ring.render(f.canvas, f.ui, f.w as u32, f.h as u32, f.k, f.fonts, ring_dt);
+            }
+        });
         self.drawn(frame);
     }
 }
