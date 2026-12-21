@@ -125,7 +125,11 @@ impl VsyncLock {
 /// `x` brought into a half period either side of zero.
 fn wrap(x: i64, period: i64) -> i64 {
     let r = x.rem_euclid(period);
-    if r > period / 2 { r - period } else { r }
+    if r > period / 2 {
+        r - period
+    } else {
+        r
+    }
 }
 
 fn read_vsync() -> Option<i64> {
