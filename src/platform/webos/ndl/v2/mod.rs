@@ -15,7 +15,7 @@ use crate::core::media::{AudioPlane, MediaClock, VideoSink, VideoSinkCaps};
 
 use super::{arm_load, ffi, lock_ffi, mark_frame_fed_logged, LOAD_COMPLETED};
 
-mod dump;
+pub mod dump;
 mod load;
 mod plane;
 

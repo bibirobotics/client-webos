@@ -10,6 +10,11 @@ use pf_client_core::shortcuts::{Event as Edge, Out};
 use sdl3::event::Event;
 use sdl3::joystick::JoystickId;
 
+/// Bench: the pad chord that starts or stops the stream dump (`ndl::stream_dump`).
+const DUMP_CHORD: u32 = punktfunk_core::input::gamepad::BTN_BACK
+    | punktfunk_core::input::gamepad::BTN_LS_CLICK
+    | punktfunk_core::input::gamepad::BTN_RS_CLICK;
+
 impl Stream {
     /// Routes one SDL event. `now` is the tick's, for the remote gate; `osk` is whether the
     /// on-screen keyboard is up, whose keys have no node of their own.
@@ -205,6 +210,17 @@ impl Stream {
                     Event::GamepadButtonDown { .. } => Edge::Press(bit),
                     _ => Edge::Release(bit),
                 };
+                // Bench: Back + L3 + R3 together toggle the stream dump; still forwarded.
+                if DUMP_CHORD & bit != 0 {
+                    if matches!(edge, Edge::Press(_)) {
+                        self.dump_held |= bit;
+                        if self.dump_held == DUMP_CHORD {
+                            crate::platform::webos::ndl::stream_dump::toggle();
+                        }
+                    } else {
+                        self.dump_held &= !bit;
+                    }
+                }
                 let outs = slot.shortcuts.step(edge, now);
                 self.pad_out(cx, which, outs)?;
             }

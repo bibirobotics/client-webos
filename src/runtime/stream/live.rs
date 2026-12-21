@@ -209,6 +209,7 @@ impl App {
             focused: window_focused(),
             input_suspended: false,
             tap_up: None,
+            dump_held: 0,
             disconnect: ConfirmDialog::new(
                 pf_l10n::console::console_webos_stop_title(),
                 pf_l10n::console::console_webos_stop_body(),
@@ -330,6 +331,9 @@ impl Stream {
         self.tick_ring(cx)?;
         self.tick_dialog_shortcuts(cx);
         self.tick_remote_actions(cx, osk);
+        if let Some(text) = crate::platform::webos::ndl::stream_dump::take_notice() {
+            self.hud.notify(text);
+        }
         self.sync_capture(cx, events);
         let dialog_shown = self.tick_dialog(cx)?;
         // Audio drains on its own threads either way now — the software path on

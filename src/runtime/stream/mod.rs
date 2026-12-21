@@ -428,6 +428,8 @@ struct Stream {
     input_suspended: bool,
     /// A dial tap of Guide or QAM still owes its release: `(bit, pad, due)`.
     tap_up: Option<(u32, u8, Instant)>,
+    /// Bench: the pad buttons of the stream-dump chord (Back + L3 + R3) held right now.
+    dump_held: u32,
 
     // ---- the dial and the stop dialog ---------------------------------------------------------
     /// "Stop streaming?" — 0 = "Disconnect" focused, 1 = "Cancel" (default on open — safer).

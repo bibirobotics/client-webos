@@ -42,6 +42,7 @@ use super::poll_until;
 
 #[cfg(test)]
 pub use v2::OPUS_51_SILENCE;
+pub use v2::dump as stream_dump;
 pub use v2::{NdlVideo, OPUS_51_LAYOUT};
 
 /// `NDL_VIDEO_TYPE` values this client can request (matches the codec the host's

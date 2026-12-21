@@ -133,6 +133,12 @@ impl Hud {
         self.last = None;
     }
 
+    /// A one-off toast (the bench's stream-dump starts and stops).
+    pub(super) fn notify(&mut self, text: String) {
+        self.notif.show(text);
+        self.redraw_now();
+    }
+
     /// Connection-issue toast, once per hold that outlasts [`HOLD_TOAST_AFTER`] — the same
     /// "network trouble" signal the stats overlay's "Beat" line reads, visible without the
     /// overlay open. No matching "recovered" toast: the picture resuming is that signal.
