@@ -138,14 +138,15 @@ impl VideoPump {
             self.on_frame(&frame);
         }
         while !stop.load(Ordering::Relaxed) {
-            // Bench black-frame insertion: the wait ends when the black picture is due.
+            // Bench black-frame insertion: the wait ends when the next filler picture is due.
             let mut wait = FRAME_WAIT;
-            if let Some(at) = self.stage.black_due() {
+            if let Some(at) = self.stage.filler_due() {
                 let left = at.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    self.stage.feed_black();
-                } else {
-                    wait = left.min(FRAME_WAIT);
+                    self.stage.feed_filler();
+                }
+                if let Some(at) = self.stage.filler_due() {
+                    wait = at.saturating_duration_since(Instant::now()).min(FRAME_WAIT);
                 }
             }
             let timed = wait < FRAME_WAIT;
@@ -157,7 +158,7 @@ impl VideoPump {
                     break;
                 }
                 Ok(frame) => self.on_frame(&frame),
-                // Woken for a black picture, not idle: the next turn feeds it.
+                // Woken for a filler picture, not idle: the next turn feeds it.
                 Err(PunktfunkError::NoFrame) if timed => {}
                 // The SAME heartbeat as the frame path, not a second consumer of the tick: this
                 // arm used to swallow the fire and print only the idle line, so an idle stretch

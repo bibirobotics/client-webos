@@ -26,7 +26,7 @@ mod timing;
 
 pub use black_frame::BLACK_FRAMES;
 
-use black_frame::BlackFrames;
+use black_frame::{BlackFrames, Filler};
 use parts::{AuParts, PartStep};
 use poc_bridge::PocBridge;
 use recovery::{HoldGate, Recovery};
@@ -139,10 +139,10 @@ pub struct VideoStage {
     poc_bridge: Option<PocBridge>,
     /// HEVC only, bench: the black picture that may follow the last one (`black_frame`).
     black: Option<BlackFrames>,
-    /// When the black picture after the last one is due; a delivery before then cancels it.
-    black_at: Option<Instant>,
-    /// The last picture's stamp, which the black picture after it follows.
-    black_base_ns: u64,
+    /// The next filler picture and when it is due; a delivery before then cancels it.
+    filler: Option<(Instant, Filler)>,
+    /// The last host picture's stamp and feed time, which the fillers after it count from.
+    filler_base: (u64, Instant),
     /// One stream interval: the black picture's delay after the picture it follows.
     stream_interval: Duration,
     /// Black pictures fed this session, for the log.
@@ -185,8 +185,8 @@ impl VideoStage {
             frames: 0,
             poc_bridge: cfg.hevc.then(PocBridge::default),
             black: cfg.hevc.then(BlackFrames::default),
-            black_at: None,
-            black_base_ns: 0,
+            filler: None,
+            filler_base: (0, Instant::now()),
             stream_interval: Duration::from_nanos(1_000_000_000 / u64::from(stream_hz)),
             blacks: 0,
         }
@@ -351,37 +351,48 @@ impl VideoStage {
         self.au_base_ns = None;
     }
 
-    /// When a black picture is due (bench black-frame insertion), for the pump's wait.
-    pub fn black_due(&self) -> Option<Instant> {
-        self.black_at
+    /// When a filler picture is due (bench black-frame insertion), for the pump's wait.
+    pub fn filler_due(&self) -> Option<Instant> {
+        self.filler.map(|(at, _)| at)
     }
 
-    /// Feeds the black picture that follows the last one — see `black_frame`.
-    pub fn feed_black(&mut self) {
-        self.black_at = None;
+    /// Feeds the filler picture that is due — see `black_frame` — and plans the next: black and
+    /// a copy of the last host picture alternate, one per stream interval, until the host sends
+    /// again. Without the copies a still scene, which the host does not resend, would sit on black.
+    pub fn feed_filler(&mut self) {
+        let Some((due, filler)) = self.filler.take() else {
+            return;
+        };
         if self.holding() || self.sink.is_dead() {
             return;
         }
-        let Some(picture) = self.black.as_ref().and_then(BlackFrames::picture) else {
+        let Some(picture) = self.black.as_ref().and_then(|black| black.picture(filler)) else {
             return;
         };
-        // Half an interval on: after the picture it follows, ahead of the next one.
-        let stamp = self.black_base_ns + u64::try_from(self.stream_interval.as_nanos() / 2).unwrap_or(0);
+        let (base_ns, base_at) = self.filler_base;
+        let stamp = base_ns + u64::try_from(due.saturating_duration_since(base_at).as_nanos()).unwrap_or(0);
         match self.sink.feed(&picture, stamp) {
             Ok(()) => {
                 self.blacks += 1;
                 if self.blacks == 1 {
                     tracing::info!(bytes = picture.len(), "black frames: the first one fed");
                 }
+                let next = match filler {
+                    Filler::Black => Filler::Copy,
+                    Filler::Copy => Filler::Black,
+                };
+                // A filler fed late (the thread was held up) does not make the next ones burst.
+                let at = (due + self.stream_interval).max(Instant::now());
+                self.filler = Some((at, next));
             }
-            Err(e) => tracing::warn!("black frame refused: {e:#}"),
+            Err(e) => tracing::warn!("filler picture refused: {e:#}"),
         }
     }
 
     fn feed(&mut self, au: &[u8], pts_ns: u64, flags: FrameFlags) -> SinkResult {
-        // A delivery before the black picture was due takes its slot: the stream runs at the
-        // panel's rate, and there is no refresh to blank.
-        self.black_at = None;
+        // A delivery before the filler was due takes its slot: the stream runs at the panel's
+        // rate, and there is no refresh to fill.
+        self.filler = None;
         // Check before gate; otherwise hold re-decides this on every frame.
         if self.sink.is_dead() {
             return SinkResult::Dead;
@@ -438,8 +449,9 @@ impl VideoStage {
                 if let Some(black) = &mut self.black {
                     black.note_fed(au);
                     if black_frame::armed() {
-                        self.black_at = Some(Instant::now() + self.stream_interval);
-                        self.black_base_ns = base_ns;
+                        let now = Instant::now();
+                        self.filler = Some((now + self.stream_interval, Filler::Black));
+                        self.filler_base = (base_ns, now);
                     }
                 }
                 // Clock read is per-picture vDSO; guarded by timing gate.
