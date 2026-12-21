@@ -7,13 +7,12 @@ use super::*;
 use crate::core::dial::PadRoute;
 use crate::runtime::overlay::ConfirmAction;
 use pf_client_core::shortcuts::{Event as Edge, Out};
+use punktfunk_core::input::gamepad::{BTN_BACK, BTN_LS_CLICK, BTN_RS_CLICK};
 use sdl3::event::Event;
 use sdl3::joystick::JoystickId;
 
 /// Bench: the pad chord that starts or stops the stream dump (`ndl::stream_dump`).
-const DUMP_CHORD: u32 = punktfunk_core::input::gamepad::BTN_BACK
-    | punktfunk_core::input::gamepad::BTN_LS_CLICK
-    | punktfunk_core::input::gamepad::BTN_RS_CLICK;
+const DUMP_CHORD: u32 = BTN_BACK | BTN_LS_CLICK | BTN_RS_CLICK;
 
 impl Stream {
     /// Routes one SDL event. `now` is the tick's, for the remote gate; `osk` is whether the

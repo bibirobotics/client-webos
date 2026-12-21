@@ -135,10 +135,8 @@ fn close(st: &mut State, why: &str) {
         st.total += a.bytes;
         let secs = now_ns().saturating_sub(a.start_ns) as f64 / 1e9;
         tracing::info!(lost = a.lost, bytes = a.bytes, why, "stream dump finished");
-        notice(format!(
-            "Enregistrement arrêté : {secs:.0} s, {:.0} Mo ({why})",
-            a.bytes as f64 / 1_048_576.0
-        ));
+        let mo = a.bytes as f64 / 1_048_576.0;
+        notice(format!("Enregistrement arrêté : {secs:.0} s, {mo:.0} Mo ({why})"));
     }
 }
 
@@ -152,7 +150,8 @@ fn poll_files() -> Option<u64> {
     let text = std::fs::read_to_string(&trigger).ok()?;
     let _ = std::fs::rename(&trigger, format!("{DIR}/dump_stream.used"));
     let secs: u64 = text.trim().parse().unwrap_or(MAX_SECS);
-    Some(if secs == 0 { MAX_SECS } else { secs.min(MAX_SECS) })
+    let secs = if secs == 0 { MAX_SECS } else { secs };
+    Some(secs.min(MAX_SECS))
 }
 
 /// One fed unit. `t_ns` is [`now_ns`] taken before the feed (a full NDL queue blocks the feed).
@@ -179,23 +178,28 @@ pub(super) fn record(au: &[u8], pts_ns: u64, t_ns: u64, depth: impl FnOnce() -> 
         _ => {}
     }
     let total = st.total;
-    let Some(a) = st.active.as_mut() else { return };
-    if t_ns > a.limit_ns {
+    let (late, full) = match st.active.as_ref() {
+        Some(a) => (t_ns > a.limit_ns, total + a.bytes + au.len() as u64 > MAX_BYTES),
+        None => return,
+    };
+    if late {
         close(&mut st, "durée atteinte");
         return;
     }
-    if total + a.bytes + au.len() as u64 > MAX_BYTES {
+    if full {
         close(&mut st, "400 Mo atteints");
         return;
     }
-    a.bytes += au.len() as u64;
-    let rec = Rec {
-        t_ns,
-        pts_ns,
-        depth: depth().unwrap_or(-1),
-        au: au.to_vec(),
-    };
-    if let Err(TrySendError::Full(_)) = a.tx.try_send(Some(rec)) {
-        a.lost += 1;
+    if let Some(a) = st.active.as_mut() {
+        a.bytes += au.len() as u64;
+        let rec = Rec {
+            t_ns,
+            pts_ns,
+            depth: depth().unwrap_or(-1),
+            au: au.to_vec(),
+        };
+        if let Err(TrySendError::Full(_)) = a.tx.try_send(Some(rec)) {
+            a.lost += 1;
+        }
     }
 }
