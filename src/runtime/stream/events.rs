@@ -7,12 +7,15 @@ use super::*;
 use crate::core::dial::PadRoute;
 use crate::runtime::overlay::ConfirmAction;
 use pf_client_core::shortcuts::{Event as Edge, Out};
-use punktfunk_core::input::gamepad::{BTN_BACK, BTN_LS_CLICK, BTN_RS_CLICK};
+use punktfunk_core::input::gamepad::{BTN_BACK, BTN_LS_CLICK, BTN_RB, BTN_RS_CLICK};
 use sdl3::event::Event;
 use sdl3::joystick::JoystickId;
 
 /// Bench: the pad chord that starts or stops the stream dump (`ndl::stream_dump`).
 const DUMP_CHORD: u32 = BTN_BACK | BTN_LS_CLICK | BTN_RS_CLICK;
+
+/// Bench: the pad chord that cycles the black-frame insertion (`super::bfi`).
+const BFI_CHORD: u32 = BTN_BACK | BTN_LS_CLICK | BTN_RB;
 
 impl Stream {
     /// Routes one SDL event. `now` is the tick's, for the remote gate; `osk` is whether the
@@ -218,6 +221,18 @@ impl Stream {
                         }
                     } else {
                         self.dump_held &= !bit;
+                    }
+                }
+                // Bench: Back + L3 + RB together cycle the black-frame insertion; still forwarded.
+                if BFI_CHORD & bit != 0 {
+                    if matches!(edge, Edge::Press(_)) {
+                        self.bfi_held |= bit;
+                        if self.bfi_held == BFI_CHORD {
+                            let text = self.bfi.cycle();
+                            self.hud.notify(text);
+                        }
+                    } else {
+                        self.bfi_held &= !bit;
                     }
                 }
                 let outs = slot.shortcuts.step(edge, now);

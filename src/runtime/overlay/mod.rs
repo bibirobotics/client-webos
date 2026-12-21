@@ -141,7 +141,23 @@ pub(super) fn frame(
     draw: impl FnOnce(&Frame<'_>),
 ) -> Result<()> {
     // Never vsync: every caller here draws over live video, on the thread forwarding input.
-    let gl = super::console_flow::bring_up(gl, window, false)?;
+    frame_synced(gl, window, fonts, ui, display, clear, false, draw)
+}
+
+/// [`frame`], with the swap blocking on the panel's refresh when `vsync`. Only the bench's
+/// black-frame insertion asks for it: it must land one swap on every refresh.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn frame_synced(
+    gl: &mut Option<ConsoleGl>,
+    window: &sdl3::video::Window,
+    fonts: &Fonts,
+    ui: &theme::Frame,
+    display: (u32, u32),
+    clear: Color4f,
+    vsync: bool,
+    draw: impl FnOnce(&Frame<'_>),
+) -> Result<()> {
+    let gl = super::console_flow::bring_up(gl, window, vsync)?;
     let (dw, dh) = window.size_in_pixels();
     {
         let surface = gl.surface(dw, dh)?;

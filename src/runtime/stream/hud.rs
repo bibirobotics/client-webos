@@ -174,7 +174,13 @@ impl Hud {
     /// The overlays' pass, while the stop dialog has no frame of its own on screen
     /// (`dialog_shown`). Stats and log share one clear/execute/present so neither erases the
     /// other's tile.
-    pub(super) fn draw(&mut self, cx: &mut Cx<'_>, ring: &mut pf_console_ui::Ring, dialog_shown: bool) {
+    pub(super) fn draw(
+        &mut self,
+        cx: &mut Cx<'_>,
+        ring: &mut pf_console_ui::Ring,
+        bfi: &mut super::bfi::Bfi,
+        dialog_shown: bool,
+    ) {
         // `log_overlay_lines()` deferred to the throttled block below, not called every
         // ~2ms tick — it locks the same mutex log writes contend on ~500x/s.
         // Only the alpha here: the text is borrowed inside the draw, past the redraw gate.
@@ -193,7 +199,10 @@ impl Hud {
         let log_overlay_on = log_overlay_state() != LogOverlayState::Off;
         let ring_damage = ring.damage();
         let ring_visible = ring_damage != 0;
-        let active = stats_alpha.is_some() || log_overlay_on || notif_active || ring_visible || hint_frame.is_some();
+        // Bench black-frame insertion draws every refresh; the stop dialog's frames take over.
+        let bfi_on = bfi.active() && !dialog_shown;
+        let active =
+            stats_alpha.is_some() || log_overlay_on || notif_active || ring_visible || hint_frame.is_some() || bfi_on;
         if self.was_active && !active {
             // Nothing else clears this window when the last overlay disappears.
             // A wipe that could not draw stays owed, so the next tick tries it again.
@@ -209,7 +218,8 @@ impl Hud {
             Duration::from_millis(500)
         };
         let ring_due = ring_visible && ring_damage != self.ring_drawn && self.ring_drawn_at.elapsed() >= RING_FRAME;
-        if !(active && !dialog_shown && (ring_due || self.last.is_none_or(|t| t.elapsed() >= redraw_interval))) {
+        let due = bfi_on || ring_due || self.last.is_none_or(|t| t.elapsed() >= redraw_interval);
+        if !(active && !dialog_shown && due) {
             return;
         }
         self.last = Some(Instant::now());
@@ -229,13 +239,15 @@ impl Hud {
         let (lines, tier, corner, scale) = (&self.lines, self.tier, self.corner, self.scale);
         let log_rows = &mut self.log_rows;
         let notif_frame = if notif_active { self.notif.frame() } else { None };
-        let frame = overlay::frame(
+        let clear = if bfi_on { bfi.next_clear() } else { overlay::TRANSPARENT };
+        let frame = overlay::frame_synced(
             cx.gl,
             cx.window,
             cx.fonts,
             cx.ui,
             cx.display,
-            overlay::TRANSPARENT,
+            clear,
+            bfi_on,
             |f| {
                 if let Some(alpha) = stats_alpha {
                     overlay::stats(f, lines, &stats_hint(tier), alpha, corner, scale);

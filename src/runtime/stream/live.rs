@@ -210,6 +210,8 @@ impl App {
             input_suspended: false,
             tap_up: None,
             dump_held: 0,
+            bfi_held: 0,
+            bfi: super::bfi::Bfi::new(),
             disconnect: ConfirmDialog::new(
                 pf_l10n::console::console_webos_stop_title(),
                 pf_l10n::console::console_webos_stop_body(),
@@ -334,6 +336,9 @@ impl Stream {
         if let Some(text) = crate::platform::webos::ndl::stream_dump::take_notice() {
             self.hud.notify(text);
         }
+        if let Some(text) = self.bfi.poll() {
+            self.hud.notify(text);
+        }
         self.sync_capture(cx, events);
         let dialog_shown = self.tick_dialog(cx)?;
         // Audio drains on its own threads either way now — the software path on
@@ -343,7 +348,7 @@ impl Stream {
         // Unconditional so both feedback planes keep draining with no pad attached.
         cx.connected.pump_feedback_once(cx.pads);
         // Skipped while the dialog owns the canvas.
-        self.hud.draw(cx, &mut self.ring, dialog_shown);
+        self.hud.draw(cx, &mut self.ring, &mut self.bfi, dialog_shown);
         self.ended(cx)
     }
 

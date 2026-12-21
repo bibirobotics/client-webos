@@ -11,6 +11,7 @@ use crate::platform::webos::input::{webos_scancode_down as key_down, RemoteKey, 
 use pf_client_core::menu_nav::MenuEvent;
 use std::sync::Arc;
 
+mod bfi;
 mod events;
 mod hud;
 pub(super) mod live;
@@ -430,6 +431,10 @@ struct Stream {
     tap_up: Option<(u32, u8, Instant)>,
     /// Bench: the pad buttons of the stream-dump chord (Back + L3 + R3) held right now.
     dump_held: u32,
+    /// Bench: the pad buttons of the black-frame-insertion chord (Back + L3 + RB) held right now.
+    bfi_held: u32,
+    /// Bench: black-frame insertion over the video (`bfi`).
+    bfi: bfi::Bfi,
 
     // ---- the dial and the stop dialog ---------------------------------------------------------
     /// "Stop streaming?" — 0 = "Disconnect" focused, 1 = "Cancel" (default on open — safer).
