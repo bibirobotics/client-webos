@@ -23,6 +23,7 @@ mod parts;
 mod poc_bridge;
 mod recovery;
 mod timing;
+mod vsync_lock;
 
 pub use black_frame::BLACK_FRAMES;
 
@@ -31,6 +32,7 @@ use parts::{AuParts, PartStep};
 use poc_bridge::PocBridge;
 use recovery::{HoldGate, Recovery};
 use timing::FeedTiming;
+use vsync_lock::VsyncLock;
 
 /// One delivery off the transport, as the pump sees it — the stage decides what it means.
 pub struct WireFrame<'a> {
@@ -147,6 +149,8 @@ pub struct VideoStage {
     stream_interval: Duration,
     /// Black pictures fed this session, for the log.
     blacks: u64,
+    /// Bench: the hold that keeps pictures off the refresh boundary (`vsync_lock`).
+    vsync: VsyncLock,
 }
 
 impl VideoStage {
@@ -189,6 +193,7 @@ impl VideoStage {
             filler_base: (0, Instant::now()),
             stream_interval: Duration::from_nanos(1_000_000_000 / u64::from(stream_hz)),
             blacks: 0,
+            vsync: VsyncLock::new(Duration::from_nanos(1_000_000_000 / u64::from(stream_hz))),
         }
     }
 
@@ -316,6 +321,12 @@ impl VideoStage {
 
     /// Present one delivery or skip it. Owns AU reassembly, timeline, and timestamp mapping.
     pub fn submit(&mut self, frame: &WireFrame<'_>) -> SinkResult {
+        // Bench: a picture that opens an AU waits off the refresh boundary — see `vsync_lock`.
+        if self.au_base_ns.is_none() {
+            if let Some(wait) = self.vsync.delay() {
+                std::thread::sleep(wait);
+            }
+        }
         // AU with missing predecessor is undecodable; only reanchor clears it.
         let PartStep::Feed { partial, lost_parts } = self.parts.step(frame, self.caps.partial_au) else {
             self.abandon_open_au();
