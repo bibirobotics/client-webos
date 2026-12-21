@@ -20,7 +20,8 @@
 use std::time::{Duration, Instant};
 
 const FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_phase";
-const VSYNC_EVENT: &str = "/sys/class/graphics/fb0/vsync_event";
+// The jail mounts `/sys/devices`, not `/sys/class/graphics`.
+const VSYNC_EVENT: &str = "/sys/devices/virtual/graphics/fb0/vsync_event";
 const POLL: Duration = Duration::from_secs(1);
 /// The smoothing of the arrival phase: each picture moves the mean by this fraction of its offset.
 const SMOOTHING: i64 = 16;
