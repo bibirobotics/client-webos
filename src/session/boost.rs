@@ -7,6 +7,15 @@
 //! without a keyframe.
 //!
 //! Going back is quick, a few pictures: at the full rate the raised one could overrun the link.
+//!
+//! Bench: a `no_boost` file in the app directory holds the set bitrate while it is there, to
+//! compare both within one stream. The vsync lock's reader thread looks for it.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(super) const OFF_FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/no_boost";
+/// Whether [`OFF_FILE`] is there.
+pub(super) static OFF: AtomicBool = AtomicBool::new(false);
 
 /// Half of it is what the wire carries: 150 Mbps, which both the Wi-Fi and a USB adapter of a C1
 /// took without a loss.
@@ -42,7 +51,7 @@ impl Boost {
             self.close = 0;
             self.spaced_since.get_or_insert(pts_ns);
         }
-        if self.close >= CLOSE_RUN {
+        if self.close >= CLOSE_RUN || OFF.load(Ordering::Relaxed) {
             self.spaced_since = None;
         }
         let spaced = self

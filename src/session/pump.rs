@@ -294,6 +294,7 @@ impl VideoPump {
         let wire = WireFrame {
             data: &frame.data,
             pts_ns: frame.pts_ns,
+            received_ns: frame.received_ns,
             index: frame.frame_index,
             part: frame.part,
             reanchor: frame.flags & (u32::from(FLAG_SOF) | USER_FLAG_RECOVERY_ANCHOR) != 0,

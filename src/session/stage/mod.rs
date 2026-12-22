@@ -42,6 +42,8 @@ pub struct WireFrame<'a> {
     pub data: &'a [u8],
     /// Host capture-clock PTS.
     pub pts_ns: u64,
+    /// When the network delivered it, in Unix ns; 0 if unknown.
+    pub received_ns: u64,
     pub index: u32,
     /// Slice-progressive piece info, `None` for a whole-AU delivery
     /// (`punktfunk_core::session::FramePart`).
@@ -330,7 +332,7 @@ impl VideoStage {
     pub fn submit(&mut self, frame: &WireFrame<'_>) -> SinkResult {
         // Bench: a picture that opens an AU waits for its slot — see `vsync_lock`.
         if self.au_base_ns.is_none() {
-            self.wait_for_slot(frame.pts_ns);
+            self.wait_for_slot(frame.pts_ns, frame.received_ns);
         }
         // AU with missing predecessor is undecodable; only reanchor clears it.
         let PartStep::Feed { partial, lost_parts } = self.parts.step(frame, self.caps.partial_au) else {
@@ -369,8 +371,8 @@ impl VideoStage {
 
     /// Holds the picture stamped `pts_ns` until its slot on the refresh grid, when the lock runs. A
     /// filler due a refresh before that slot is fed on the way: the picture came early for it.
-    fn wait_for_slot(&mut self, pts_ns: u64) {
-        let release = self.vsync.schedule(pts_ns);
+    fn wait_for_slot(&mut self, pts_ns: u64, received_ns: u64) {
+        let release = self.vsync.schedule(pts_ns, received_ns);
         self.slot = release.map(|release| release.slot);
         // 0 is "off" to the overlay.
         let hold_us = self.vsync.hold_us().map_or(0, |us| us.max(1));
@@ -754,6 +756,7 @@ mod tests {
         WireFrame {
             data: &[0u8; 4],
             pts_ns: u64::from(index) * 16_666_667,
+            received_ns: 0,
             index,
             part: part.map(|(first, last, offset)| punktfunk_core::session::FramePart { offset, first, last }),
             reanchor,
@@ -1011,6 +1014,7 @@ mod tests {
         let _ = h.stage.submit(&WireFrame {
             data: &[0u8; 4],
             pts_ns: 0,
+            received_ns: 0,
             index: 6,
             part: None,
             reanchor: true,

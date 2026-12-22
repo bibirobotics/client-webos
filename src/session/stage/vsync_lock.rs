@@ -10,13 +10,16 @@
 //! While on, each picture gets a release time instead of going out as it arrives:
 //!
 //! - its expected arrival is the host's stamp plus the smoothed transit time, which leaves the
-//!   network's jitter out;
+//!   network's jitter out. It is timed as it comes off the network, not as the video thread takes
+//!   it up: after a stall the pictures queue, and their wait would pass for a longer transit and
+//!   keep the queue standing;
 //! - its slot is a grid point (one per refresh, at the target phase) near that arrival plus a hold
 //!   of 0 to one refresh, itself moved slowly so that the slots stay centred. A game at half the
 //!   panel's rate can get more, against the network's jitter ([`MARGIN_FILE`]). The slots keep the
 //!   stream's own cadence and give up a refresh only when that leaves them well off;
 //! - a picture ahead of its slot waits for it; one behind goes out at once, which still makes the
-//!   same refresh unless it is most of a refresh late, and then it takes the next slot.
+//!   same refresh unless it is most of a refresh late, and then it takes the next slot. A queue
+//!   goes out one picture a refresh where the game leaves refreshes free, else all at once.
 //!
 //! The target sits after the point where NDL takes a picture for the next refresh, which leaves
 //! late pictures most of a refresh. Filming a C1 while recording the feeds put that point 3.3 ms
@@ -37,6 +40,7 @@ use std::sync::{Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::black_frame;
+use crate::session::boost;
 
 const FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_phase";
 /// The least hold in µs for pictures at least [`SPACED`] apart; no file, or 0: none. Read like
@@ -75,10 +79,15 @@ const LIT_INTERVAL_NS: i64 = 10_000_000;
 /// How far the hold may leave its range before the slots move by one refresh.
 const SLACK_NS: i64 = 1_000_000;
 /// The spacing from which pictures get the margin, in hundredths of a refresh. Closer ones would wait
-/// for each other: a picture's arrival is only seen once the one before it is fed.
+/// for each other: a picture is only taken up once the one before it is fed.
 const SPACED: i64 = 150;
-/// A transit time this far off the smoothed one is a new situation, not jitter.
+/// A transit time this far past the smoothed one is a new situation, not a stall, once
+/// [`RESTART_RUN`] pictures in a row have it.
 const RESTART_NS: i64 = 100_000_000;
+const RESTART_RUN: u32 = 16;
+/// How far ahead of its expected arrival a picture may be, in refreshes. Jitter only delays: past
+/// this the smoothed transit was taken during a stall.
+const EARLY: i64 = 2;
 
 /// How far off its nominal rate the panel may be, in parts per million: past this the stream slips
 /// a refresh every few seconds. The first seconds of a stream are often off, then settle.
@@ -196,9 +205,10 @@ impl VsyncLock {
         }
     }
 
-    /// When to feed the picture stamped `pts_ns` that just arrived, when on. In the past for a
-    /// picture that is late for its slot but still makes the refresh.
-    pub(super) fn schedule(&mut self, pts_ns: u64) -> Option<Release> {
+    /// When to feed the picture stamped `pts_ns` that the network delivered at `received_ns` (Unix
+    /// ns, 0 if unknown), when on. In the past for a picture that is late for its slot but still
+    /// makes the refresh.
+    pub(super) fn schedule(&mut self, pts_ns: u64, received_ns: u64) -> Option<Release> {
         PICTURE_NS.store(monotonic_ns(), Ordering::Relaxed);
         let anchor = ANCHOR_NS.load(Ordering::Relaxed);
         let running = wanted() && anchor > 0;
@@ -223,7 +233,8 @@ impl VsyncLock {
             Grid::every(point, period, MARGIN_NS.load(Ordering::Relaxed))
         };
         let (at, now) = (Instant::now(), monotonic_ns());
-        let (slot, moved) = self.slots.next(now, i64::try_from(pts_ns).ok()?, grid);
+        let arrived = now - queued_ns(received_ns);
+        let (slot, moved) = self.slots.next(now, arrived, i64::try_from(pts_ns).ok()?, grid);
         let lead = if lit && moved { period * LIT_LEAD / 100 } else { 0 };
         Some(Release {
             feed: shifted(at, slot - lead - now)?,
@@ -260,6 +271,17 @@ fn shifted(at: Instant, by_ns: i64) -> Option<Instant> {
     } else {
         at.checked_sub(by)
     }
+}
+
+/// How long ago `received_ns` was, on the wall clock. None at all if unknown or in the future, and
+/// a second at most: a step of that clock must not pass for a wait.
+fn queued_ns(received_ns: u64) -> i64 {
+    if received_ns == 0 {
+        return 0;
+    }
+    let received = std::time::UNIX_EPOCH + Duration::from_nanos(received_ns);
+    let queued = received.elapsed().unwrap_or_default();
+    i64::try_from(queued.as_nanos()).unwrap_or(i64::MAX).min(1_000_000_000)
 }
 
 /// Where slots may be, in ns.
@@ -313,12 +335,16 @@ struct Slots {
     spacing_ns: i64,
     /// The last picture's slot and host stamp.
     last: Option<(i64, i64)>,
+    /// The slot the last picture went out for, which is a later one if it was late.
+    fed: Option<i64>,
+    /// Pictures in a row past [`RESTART_NS`].
+    away: u32,
 }
 
 impl Slots {
-    /// The slot of the picture stamped `pts` that arrived at `now`, and whether it is a later one
-    /// than its own, which it was too late for.
-    fn next(&mut self, now: i64, pts: i64, grid: Grid) -> (i64, bool) {
+    /// The slot of the picture stamped `pts` that came at `arrived` and is taken up `now`, and
+    /// whether it is a later one than its own, which it was too late for.
+    fn next(&mut self, now: i64, arrived: i64, pts: i64, grid: Grid) -> (i64, bool) {
         let Grid { period, step, .. } = grid;
         // The vsync stamps say nothing of which refreshes are the lit ones: the last slot does.
         let point = match self.last {
@@ -335,11 +361,13 @@ impl Slots {
         } else {
             0
         };
-        let off = (now - pts) - self.transit_ns;
-        if self.seen == 0 || off.abs() > RESTART_NS {
+        let off = (arrived - pts) - self.transit_ns;
+        self.away = if off > RESTART_NS { self.away + 1 } else { 0 };
+        if self.seen == 0 || off < -EARLY * period || self.away >= RESTART_RUN {
             self.seen = 0;
-            self.transit_ns = now - pts;
-            self.hold_ns = (point - now - margin).rem_euclid(step) + margin;
+            self.away = 0;
+            self.transit_ns = arrived - pts;
+            self.hold_ns = (point - arrived - margin).rem_euclid(step) + margin;
             self.last = None;
         } else {
             self.transit_ns += off.clamp(-period, period) / (self.seen + 1);
@@ -374,10 +402,19 @@ impl Slots {
         self.last = Some((slot, pts));
         // Too late for its refresh: the next slot still ahead, or just gone.
         let late = now - slot - grid.late;
-        if late > 0 {
+        let mut moved = late > 0;
+        if moved {
             slot += (late / step + 1) * step;
         }
-        (slot, late > 0)
+        // A queue: one picture a refresh catches up without losing any, if refreshes are free.
+        if let Some(fed) = self.fed.filter(|_| self.spacing_ns * 100 >= step * SPACED) {
+            if slot < fed + step / 2 {
+                slot += (fed + step - slot + step / 2) / step * step;
+                moved = true;
+            }
+        }
+        self.fed = Some(slot);
+        (slot, moved)
     }
 }
 
@@ -440,11 +477,15 @@ fn read_forever() {
         if MARGIN_NS.swap(margin, Ordering::Relaxed) != margin {
             tracing::info!(margin_us = margin / 1000, "vsync lock: margin read");
         }
+        let no_boost = std::path::Path::new(boost::OFF_FILE).exists();
+        if boost::OFF.swap(no_boost, Ordering::Relaxed) != no_boost {
+            tracing::info!(no_boost, "bitrate: boost setting read");
+        }
         if NEW_STREAM.swap(false, Ordering::Relaxed) {
             watch = RateWatch::default();
             turn = 0;
         }
-        // Not about vsync, but this thread is the one that runs as long as there are streams.
+        // Not about vsync either, but this thread is the one that runs as long as there are streams.
         if turn == 0 {
             turn = PRIORITY_TURNS;
             crate::platform::webos::priority::raise_stream_threads();
@@ -638,7 +679,7 @@ mod tests {
             for i in 0..600_i64 {
                 let pts = i * 2 * REFRESH;
                 let now = pts + 50_000_000 + phase * 1_000_000 + jitter[i as usize % jitter.len()];
-                let (slot, _) = slots.next(now, pts, Grid::every(2_900_000, REFRESH, 0));
+                let (slot, _) = slots.next(now, now, pts, Grid::every(2_900_000, REFRESH, 0));
                 assert_eq!((slot - 2_900_000).rem_euclid(REFRESH), 0);
                 // The averages have filled.
                 if i > 200 {
@@ -661,7 +702,7 @@ mod tests {
         for i in 0..1_200_i64 {
             let pts = i * 50_000_000 / 3;
             let now = pts + 50_000_000 + jitter[i as usize % jitter.len()];
-            let (slot, _) = slots.next(now, pts, Grid::every(0, period, 0));
+            let (slot, _) = slots.next(now, now, pts, Grid::every(0, period, 0));
             if let Some(last) = last.filter(|_| i > 200) {
                 match (slot - last) / period {
                     1 => short += 1,
@@ -689,7 +730,7 @@ mod tests {
             for i in 0..40_000_i64 {
                 let pts = i * apart * REFRESH;
                 let now = pts + 50_000_000 + pts / 5_000;
-                slots.next(now, pts, Grid::every(0, REFRESH, margin));
+                slots.next(now, now, pts, Grid::every(0, REFRESH, margin));
                 if i > 200 {
                     let hold = slots.hold_ns;
                     assert!((least..=most).contains(&hold), "{apart} apart, picture {i}: {hold}");
@@ -703,12 +744,70 @@ mod tests {
         let grid = Grid::every(0, REFRESH, 0);
         let mut slots = Slots::default();
         for i in 0..100_i64 {
-            slots.next(i * 2 * REFRESH, i * 2 * REFRESH, grid);
+            slots.next(i * 2 * REFRESH, i * 2 * REFRESH, i * 2 * REFRESH, grid);
         }
         let due = 100 * 2 * REFRESH;
-        assert_eq!(slots.next(due + 3_000_000, due, grid), (due, false));
+        assert_eq!(slots.next(due + 3_000_000, due + 3_000_000, due, grid), (due, false));
         let due = 101 * 2 * REFRESH;
-        assert_eq!(slots.next(due + 8_000_000, due, grid), (due + REFRESH, true));
+        assert_eq!(
+            slots.next(due + 8_000_000, due + 8_000_000, due, grid),
+            (due + REFRESH, true)
+        );
+    }
+
+    /// The network goes quiet and its pictures then come at once. Taken up one after the other, as
+    /// the video thread does, they must be caught up with within half a second, for good.
+    #[test]
+    fn a_stall_leaves_no_delay_behind() {
+        for (step, gap, lit) in [(1, 2, false), (1, 1, false), (2, 2, true)] {
+            for stall in [50_000_000, 102_000_000, 150_000_000, 300_000_000] {
+                for phase in 0..6 {
+                    let grid = if lit {
+                        Grid::lit(0, REFRESH)
+                    } else {
+                        Grid::every(0, REFRESH, 0)
+                    };
+                    let from = 10_000_000_000 + phase * 2_800_000;
+                    let mut slots = Slots::default();
+                    let mut free = 0;
+                    let mut before = 0;
+                    for i in 0..15_000_000_000 / (gap * REFRESH) {
+                        let pts = i * gap * REFRESH;
+                        let sent = pts + 20_000_000;
+                        let stalled = (from..from + stall).contains(&sent);
+                        let arrived = if stalled { from + stall } else { sent };
+                        let now = arrived.max(free);
+                        let (slot, _) = slots.next(now, arrived, pts, grid);
+                        free = now.max(slot);
+                        if sent < from {
+                            before = free - pts;
+                        } else if sent > from + stall + 500_000_000 {
+                            let delay = free - pts - before;
+                            assert!(delay <= step * REFRESH / 2, "stall {stall}, picture {i}: {delay}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A game at half the panel's rate leaves refreshes free: no two pictures share one.
+    #[test]
+    fn a_queue_goes_out_one_picture_a_refresh() {
+        let grid = Grid::every(0, REFRESH, 0);
+        let mut slots = Slots::default();
+        for i in 0..100_i64 {
+            let at = i * 2 * REFRESH;
+            slots.next(at, at, at, grid);
+        }
+        // Six pictures, all there when the last one is due.
+        let arrived = 105 * 2 * REFRESH;
+        let mut now = arrived;
+        for i in 0..6_i64 {
+            let (slot, _) = slots.next(now, arrived, (100 + i) * 2 * REFRESH, grid);
+            assert_eq!(slot, arrived + i * REFRESH);
+            now = slot;
+        }
     }
 
     /// Black-frame insertion: whatever is late, and whichever refresh the vsync stamp is of, slots
@@ -725,7 +824,7 @@ mod tests {
             let now = pts + 50_000_000 + i % 7 * 500_000 + late;
             // A stamp of either parity.
             let grid = Grid::lit((i / 15) * 31 * period, period);
-            let (slot, late) = slots.next(now, pts, grid);
+            let (slot, late) = slots.next(now, now, pts, grid);
             moved += i32::from(late);
             let first = *first.get_or_insert(slot);
             assert_eq!((slot - first).rem_euclid(2 * period), 0, "picture {i}");
