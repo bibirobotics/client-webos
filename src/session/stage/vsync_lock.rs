@@ -12,8 +12,9 @@
 //! - its expected arrival is the host's stamp plus the smoothed transit time, which leaves the
 //!   network's jitter out;
 //! - its slot is a grid point (one per refresh, at the target phase) near that arrival plus a hold
-//!   of 0 to one refresh, itself moved slowly so that the slots stay centred. The slots keep the
-//!   stream's own cadence and give up a refresh only when that leaves them well off;
+//!   of 0 to one refresh, itself moved slowly so that the slots stay centred. A game at half the
+//!   panel's rate gets [`MARGIN_NS`] more, against the network's jitter. The slots keep the stream's
+//!   own cadence and give up a refresh only when that leaves them well off;
 //! - a picture ahead of its slot waits for it; one behind goes out at once, which still makes the
 //!   same refresh unless it is most of a refresh late, and then it takes the next slot.
 //!
@@ -67,6 +68,14 @@ const LIT_LEAD: i64 = 25;
 const LIT_INTERVAL_NS: i64 = 10_000_000;
 /// How far the hold may leave its range before the slots move by one refresh.
 const SLACK_NS: i64 = 1_000_000;
+/// The least hold for pictures at least [`SPACED`] apart, before [`SLACK_NS`]. The hold drifts through
+/// its whole range with the clocks; near 0, jitter alone makes pictures late. Filmed on a C1 while
+/// recording the feeds, one fed on time showed a refresh late 2 times in 100, one 1 to 2 ms late 8
+/// times, 2 to 3 ms late 18 times.
+const MARGIN_NS: i64 = 4_000_000;
+/// The spacing from which pictures get the margin, in hundredths of a refresh. Closer ones would wait
+/// for each other: a picture's arrival is only seen once the one before it is fed.
+const SPACED: i64 = 150;
 /// A transit time this far off the smoothed one is a new situation, not jitter.
 const RESTART_NS: i64 = 100_000_000;
 
@@ -288,6 +297,8 @@ struct Slots {
     transit_ns: i64,
     /// From a picture's expected arrival to its slot.
     hold_ns: i64,
+    /// The smoothed time between the host's stamps.
+    spacing_ns: i64,
     /// The last picture's slot and host stamp.
     last: Option<(i64, i64)>,
 }
@@ -302,11 +313,22 @@ impl Slots {
             Some((slot, _)) => slot + wrap(grid.point - slot, period),
             None => grid.point,
         };
+        if let Some((_, stamp)) = self.last {
+            // Capped: a still screen sends nothing for a while.
+            let spacing = (pts - stamp).clamp(0, 4 * period);
+            self.spacing_ns += (spacing - self.spacing_ns) / (self.seen + 1);
+        }
+        // Under black-frame insertion the slots are two refreshes apart, and the hold as wide.
+        let margin = if step == period && self.spacing_ns * 100 >= period * SPACED {
+            MARGIN_NS
+        } else {
+            0
+        };
         let off = (now - pts) - self.transit_ns;
         if self.seen == 0 || off.abs() > RESTART_NS {
             self.seen = 0;
             self.transit_ns = now - pts;
-            self.hold_ns = (point - now).rem_euclid(step);
+            self.hold_ns = (point - now - margin).rem_euclid(step) + margin;
             self.last = None;
         } else {
             self.transit_ns += off.clamp(-period, period) / (self.seen + 1);
@@ -326,9 +348,9 @@ impl Slots {
         }
         self.hold_ns += (slot - expected - self.hold_ns) / SMOOTHING;
         // The clocks drift apart: every few minutes the slots owe or gain one step.
-        let shift = if self.hold_ns < -SLACK_NS {
+        let shift = if self.hold_ns < margin - SLACK_NS {
             step
-        } else if self.hold_ns > step + SLACK_NS {
+        } else if self.hold_ns > margin + step + SLACK_NS {
             -step
         } else {
             0
@@ -620,6 +642,24 @@ mod tests {
         assert!((17..=22).contains(&short), "{short} short pictures");
     }
 
+    /// The clocks drift 200 µs a second, so the hold goes through its whole range several times.
+    /// Pictures two refreshes apart keep their margin; ones a refresh apart never wait for more.
+    #[test]
+    fn spaced_pictures_keep_a_margin() {
+        for (apart, least, most) in [(2, 2_900_000, 13_500_000), (1, -1_100_000, 9_500_000)] {
+            let mut slots = Slots::default();
+            for i in 0..40_000_i64 {
+                let pts = i * apart * REFRESH;
+                let now = pts + 50_000_000 + pts / 5_000;
+                slots.next(now, pts, Grid::every(0, REFRESH));
+                if i > 200 {
+                    let hold = slots.hold_ns;
+                    assert!((least..=most).contains(&hold), "{apart} apart, picture {i}: {hold}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_picture_too_late_for_its_refresh_takes_the_next_slot() {
         let grid = Grid::every(0, REFRESH);
@@ -627,10 +667,14 @@ mod tests {
         for i in 0..100_i64 {
             slots.next(i * 2 * REFRESH, i * 2 * REFRESH, grid);
         }
-        let due = 100 * 2 * REFRESH;
-        assert_eq!(slots.next(due + 3_000_000, due, grid), (due, false));
-        let due = 101 * 2 * REFRESH;
-        assert_eq!(slots.next(due + 8_000_000, due, grid), (due + REFRESH, true));
+        // Held to the next refresh: on the one it arrives at, it would have no margin.
+        let slot = 201 * REFRESH;
+        assert_eq!(slots.next(slot + 3_000_000, 200 * REFRESH, grid), (slot, false));
+        let slot = 203 * REFRESH;
+        assert_eq!(
+            slots.next(slot + 8_000_000, 202 * REFRESH, grid),
+            (slot + REFRESH, true)
+        );
     }
 
     /// Black-frame insertion: whatever is late, and whichever refresh the vsync stamp is of, slots
