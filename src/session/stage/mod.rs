@@ -402,15 +402,24 @@ impl VideoStage {
         if self.holding() || self.sink.is_dead() {
             return;
         }
-        let Some(picture) = self.black.as_ref().and_then(|black| black.picture(filler)) else {
+        let Some(picture) = self.black.as_mut().and_then(|black| black.picture(filler)) else {
             return;
         };
         let (base_ns, base_at) = self.filler_base;
         let stamp = base_ns + u64::try_from(due.saturating_duration_since(base_at).as_nanos()).unwrap_or(0);
-        match self.sink.feed(&picture, stamp) {
+        // Too late for its refresh (the thread was held up), black would land on the next
+        // picture's: that refresh is given up, and the plan goes on.
+        let missed = matches!(filler, Filler::Black)
+            && Instant::now().saturating_duration_since(due) > self.stream_interval * LIT_LATE / 100;
+        let fed = if missed {
+            Ok(())
+        } else {
+            self.sink.feed(&picture, stamp)
+        };
+        match fed {
             Ok(()) => {
-                self.blacks += 1;
-                if self.blacks == 1 {
+                self.blacks += u64::from(!missed);
+                if self.blacks == 1 && !missed {
                     tracing::info!(bytes = picture.len(), "black frames: the first one fed");
                 }
                 // A copy goes out as late as its refresh allows: it is there for a still scene or a

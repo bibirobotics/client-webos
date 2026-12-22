@@ -187,6 +187,10 @@ pub(super) struct BlackFrames {
     sps: Option<Sps>,
     pps: Option<Pps>,
     last: Option<Last>,
+    /// The fillers' slice data, which the parameter sets alone decide: written once, on first use.
+    /// Writing it takes a C1 about 2 ms, too long at the moment a filler is due.
+    black_data: Option<Vec<u8>>,
+    copy_data: Option<Vec<u8>>,
 }
 
 impl BlackFrames {
@@ -199,8 +203,14 @@ impl BlackFrames {
             // Up to the next start code; a trailing zero left on it reads as padding.
             let whole = || &au[start..next_nal(au, start).map_or(au.len(), |next| next - 3)];
             match (head >> 1) & 0x3f {
-                SPS_NUT => self.sps = parse_sps(&unescape(whole(), usize::MAX)),
-                PPS_NUT => self.pps = parse_pps(&unescape(whole(), usize::MAX)),
+                SPS_NUT => {
+                    self.sps = parse_sps(&unescape(whole(), usize::MAX));
+                    self.forget_data();
+                }
+                PPS_NUT => {
+                    self.pps = parse_pps(&unescape(whole(), usize::MAX));
+                    self.forget_data();
+                }
                 0..=31 => {
                     if au.get(start + 2).is_some_and(|b| b & 0x80 != 0) {
                         self.last = self.parse_slice(&unescape(&au[start..], SLICE_HEAD));
@@ -215,12 +225,24 @@ impl BlackFrames {
 
     /// The filler picture to feed after the last picture taken, as one Annex-B NAL unit. `None`
     /// before the first picture, or for a stream this can't write one for.
-    pub(super) fn picture(&self, filler: Filler) -> Option<Vec<u8>> {
+    pub(super) fn picture(&mut self, filler: Filler) -> Option<Vec<u8>> {
         let (sps, pps, last) = (self.sps.as_ref()?, self.pps.as_ref()?, self.last.as_ref()?);
-        match filler {
-            Filler::Black => black_picture(sps, pps, last),
-            Filler::Copy => copy_picture(sps, pps, last),
-        }
+        let (head, data) = match filler {
+            Filler::Black => (
+                black_head(sps, pps, last)?,
+                self.black_data.get_or_insert_with(|| black_data(sps, pps)),
+            ),
+            Filler::Copy => (
+                copy_head(sps, pps, last)?,
+                self.copy_data.get_or_insert_with(|| copy_data(sps, pps)),
+            ),
+        };
+        Some(nal(head, data))
+    }
+
+    fn forget_data(&mut self) {
+        self.black_data = None;
+        self.copy_data = None;
     }
 
     fn parse_slice(&self, rbsp: &[u8]) -> Option<Last> {
@@ -359,23 +381,29 @@ fn slice_tail(w: &mut BitWriter, pps: &Pps, qp: i32) {
     w.align();
 }
 
-/// The black picture after `last`.
-fn black_picture(sps: &Sps, pps: &Pps, last: &Last) -> Option<Vec<u8>> {
-    black_slice(sps, pps, last).map(nal)
+/// The black picture's QP. Qp'Y = 28 whatever the depth: the DC level L then reconstructs to
+/// exactly L / 2.
+fn black_qp(sps: &Sps) -> i32 {
+    28 - 6 * (sps.bit_depth as i32 - 8)
 }
 
-fn black_slice(sps: &Sps, pps: &Pps, last: &Last) -> Option<BitWriter> {
+/// The slice header of the black picture after `last`.
+fn black_head(sps: &Sps, pps: &Pps, last: &Last) -> Option<BitWriter> {
     // Just under half the lsb range ahead: see the module notes.
     let ahead = (1i32 << (sps.lsb_bits - 1)) - 1;
     let mut w = slice_head(sps, pps, last, ahead, false)?;
-    // Qp'Y = 28 whatever the depth: the DC level L then reconstructs to exactly L / 2.
-    let qp = 28 - 6 * (sps.bit_depth as i32 - 8);
+    slice_tail(&mut w, pps, black_qp(sps));
+    Some(w)
+}
+
+/// Its slice data, which starts on a byte and owes nothing to the header but the QP.
+fn black_data(sps: &Sps, pps: &Pps) -> Vec<u8> {
+    let qp = black_qp(sps);
     let mid = 1i32 << (sps.bit_depth - 1);
     let black = 16i32 << (sps.bit_depth - 8);
     let level = 2 * (mid - black); // magnitude; the sign is negative
-    slice_tail(&mut w, pps, qp);
 
-    let mut c = Cabac::new(w);
+    let mut c = Cabac::new(BitWriter::default());
     let mut split_cu = Ctx::new(139, qp);
     let mut bypass = Ctx::new(154, qp);
     let mut part_mode = Ctx::new(184, qp);
@@ -445,13 +473,14 @@ fn black_slice(sps: &Sps, pps: &Pps, last: &Last) -> Option<BitWriter> {
         }
         c.terminate(u8::from(ctu + 1 == ctus));
     }
-    Some(c.finish())
+    c.finish().into_bytes()
 }
 
-/// The picture after `last` that copies it: a P slice of skipped CUs on `last`. Every CU merges
-/// the one candidate there is — a zero vector on reference 0, from no neighbour or from a skipped
-/// one — so with no residual and nothing for the deblocker, it decodes to `last` bit for bit.
-fn copy_picture(sps: &Sps, pps: &Pps, last: &Last) -> Option<Vec<u8>> {
+/// The slice header of the picture after `last` that copies it: a P slice of skipped CUs on `last`.
+/// Every CU merges the one candidate there is — a zero vector on reference 0, from no neighbour or
+/// from a skipped one — so with no residual and nothing for the deblocker, it decodes to `last` bit
+/// for bit.
+fn copy_head(sps: &Sps, pps: &Pps, last: &Last) -> Option<BitWriter> {
     if pps.weighted_pred {
         return None;
     }
@@ -464,10 +493,14 @@ fn copy_picture(sps: &Sps, pps: &Pps, last: &Last) -> Option<Vec<u8>> {
         w.bit(0);
     }
     w.ue(4); // five_minus_max_num_merge_cand: one candidate, so no merge_idx
-    let qp = pps.init_qp;
-    slice_tail(&mut w, pps, qp);
+    slice_tail(&mut w, pps, pps.init_qp);
+    Some(w)
+}
 
-    let mut c = Cabac::new(w);
+/// Its slice data.
+fn copy_data(sps: &Sps, pps: &Pps) -> Vec<u8> {
+    let qp = pps.init_qp;
+    let mut c = Cabac::new(BitWriter::default());
     let mut split_cu = Ctx::new(107, qp);
     let mut bypass = Ctx::new(154, qp);
     let mut skip = [Ctx::new(197, qp), Ctx::new(185, qp), Ctx::new(201, qp)];
@@ -485,14 +518,15 @@ fn copy_picture(sps: &Sps, pps: &Pps, last: &Last) -> Option<Vec<u8>> {
         c.decision(&mut skip[neighbours], 1);
         c.terminate(u8::from(ctu + 1 == ctus));
     }
-    Some(nal(c.finish()))
+    c.finish().into_bytes()
 }
 
-/// A finished slice as one Annex-B NAL unit.
-fn nal(mut w: BitWriter) -> Vec<u8> {
-    w.align();
+/// A slice's header and data as one Annex-B NAL unit.
+fn nal(head: BitWriter, data: &[u8]) -> Vec<u8> {
+    let mut rbsp = head.into_bytes();
+    rbsp.extend_from_slice(data);
     let mut out = vec![0, 0, 0, 1];
-    escape_into(&w.bytes, &mut out);
+    escape_into(&rbsp, &mut out);
     out
 }
 
@@ -845,6 +879,11 @@ impl BitWriter {
             self.bit(0);
         }
     }
+
+    fn into_bytes(mut self) -> Vec<u8> {
+        self.align();
+        self.bytes
+    }
 }
 
 /// One CABAC context: `pStateIdx` and `valMps`.
@@ -1074,6 +1113,21 @@ mod tests {
             let copy = frames.picture(Filler::Copy).expect("a copy");
             assert_eq!((copy.len() - 4, fnv1a(&copy[4..])), (len, hash));
         }
+    }
+
+    /// The slice data kept from one filler serves the next, whatever the picture between them.
+    #[test]
+    fn kept_data_matches_the_reference_model() {
+        let mut frames = BlackFrames::default();
+        frames.note_fed(&annexb(&[&SPS, &PPS, &SLICE_SPS_SET]));
+        assert!(frames.picture(Filler::Black).is_some() && frames.picture(Filler::Copy).is_some());
+        frames.note_fed(&annexb(&[&SLICE_OWN_SET]));
+        let black = frames.picture(Filler::Black).expect("a black picture");
+        assert_eq!(fnv1a(&black[4..]), 0x8259_dd51_7e6c_2cb8);
+        let copy = frames.picture(Filler::Copy).expect("a copy");
+        assert_eq!(fnv1a(&copy[4..]), 0x570b_4f64_8191_53b4);
+        frames.note_fed(&annexb(&[&PPS]));
+        assert!(frames.black_data.is_none() && frames.copy_data.is_none());
     }
 
     #[test]
