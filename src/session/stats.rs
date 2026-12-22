@@ -12,6 +12,8 @@ pub struct StreamStats {
     pub feed_us: AtomicU32,
     /// NDL render-buffer backlog or -1 if unavailable.
     pub render_backlog: AtomicI32,
+    /// Bench: how long the vsync lock holds a picture on time, in µs; `0` while it is off.
+    pub vsync_hold_us: AtomicU32,
     /// The live mapping's measured jitter (mean absolute deviation of `ready − pts`), in µs, and
     /// the frames it stamped too late to pace — see `session::timeline::PacingHealth`. Published on
     /// the heartbeat's cadence, so a stutter report can be read against it.

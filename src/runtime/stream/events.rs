@@ -7,7 +7,7 @@ use super::*;
 use crate::core::dial::PadRoute;
 use crate::runtime::overlay::ConfirmAction;
 use pf_client_core::shortcuts::{Event as Edge, Out};
-use punktfunk_core::input::gamepad::{BTN_BACK, BTN_LS_CLICK, BTN_RB, BTN_RS_CLICK};
+use punktfunk_core::input::gamepad::{BTN_BACK, BTN_LB, BTN_LS_CLICK, BTN_RB, BTN_RS_CLICK};
 use sdl3::event::Event;
 use sdl3::joystick::JoystickId;
 
@@ -16,6 +16,9 @@ const DUMP_CHORD: u32 = BTN_BACK | BTN_LS_CLICK | BTN_RS_CLICK;
 
 /// Bench: the pad chord that cycles the black-frame insertion (`super::bfi`).
 const BFI_CHORD: u32 = BTN_BACK | BTN_LS_CLICK | BTN_RB;
+
+/// Bench: the pad chord that turns the vsync lock on and off (`session::toggle_vsync_lock`).
+const VSYNC_CHORD: u32 = BTN_BACK | BTN_LS_CLICK | BTN_LB;
 
 impl Stream {
     /// Routes one SDL event. `now` is the tick's, for the remote gate; `osk` is whether the
@@ -233,6 +236,17 @@ impl Stream {
                         }
                     } else {
                         self.bfi_held &= !bit;
+                    }
+                }
+                // Bench: Back + L3 + LB together turn the vsync lock on and off; still forwarded.
+                if VSYNC_CHORD & bit != 0 {
+                    if matches!(edge, Edge::Press(_)) {
+                        self.vsync_held |= bit;
+                        if self.vsync_held == VSYNC_CHORD {
+                            self.hud.notify(session::toggle_vsync_lock());
+                        }
+                    } else {
+                        self.vsync_held &= !bit;
                     }
                 }
                 let outs = slot.shortcuts.step(edge, now);

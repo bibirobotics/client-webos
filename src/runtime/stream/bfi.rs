@@ -2,7 +2,8 @@
 //! offered to HDMI inputs only. While on, the video thread feeds a black picture one stream
 //! interval after each picture the host sent, unless the next one arrives first — see
 //! `session::stage::black_frame`. A 60 fps game on a 120 Hz stream then shows each picture
-//! for one refresh and black for the next. Nothing extra crosses the network.
+//! for one refresh and black for the next. Nothing extra crosses the network. The vsync lock
+//! (`session::stage::vsync_lock`) runs with it, so both are fed on the panel's refresh grid.
 //!
 //! - The pad chord Create/Back + L3 + RB turns it on and off.
 //! - A `bfi` file in the app directory does too: `0` is off, any other number on. It is read

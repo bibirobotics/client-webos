@@ -309,6 +309,10 @@ fn tv_extras(connected: &session::Connected, prev_cpu: &mut Option<(u64, Instant
         ndl.push_str(" · ");
         ndl.push_str(pf_l10n::console::console_webos_overlay_holding());
     }
+    let vsync_hold = stats.vsync_hold_us.load(Ordering::Relaxed);
+    if vsync_hold > 0 {
+        ndl.push_str(&format!(" · calage {:.1} ms", vsync_hold as f32 / 1000.0));
+    }
     // NDL paces the picture on the plane's lead, so a lead sagging towards zero reads as stutter.
     let layout = connected.audio_layout();
     let audio = if connected.audio_route.on_ndl_plane() {

@@ -8,6 +8,7 @@
 //!
 //! Slice-progressive reassembly sits in [`parts`], on its own so it stays testable.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,7 @@ mod timing;
 mod vsync_lock;
 
 pub use black_frame::BLACK_FRAMES;
+pub use vsync_lock::toggle_vsync_lock;
 
 use black_frame::{BlackFrames, Filler};
 use parts::{AuParts, PartStep};
@@ -149,8 +151,10 @@ pub struct VideoStage {
     stream_interval: Duration,
     /// Black pictures fed this session, for the log.
     blacks: u64,
-    /// Bench: the hold that keeps pictures off the refresh boundary (`vsync_lock`).
+    /// Bench: the release times on the panel's refresh grid (`vsync_lock`).
     vsync: VsyncLock,
+    /// The open picture's slot on that grid, when the lock runs.
+    slot: Option<Instant>,
 }
 
 impl VideoStage {
@@ -194,6 +198,7 @@ impl VideoStage {
             stream_interval: Duration::from_nanos(1_000_000_000 / u64::from(stream_hz)),
             blacks: 0,
             vsync: VsyncLock::new(Duration::from_nanos(1_000_000_000 / u64::from(stream_hz))),
+            slot: None,
         }
     }
 
@@ -258,6 +263,7 @@ impl VideoStage {
         let stream_hz = stream_hz.max(1);
         self.pacing.set_source_interval(1_000_000_000 / u64::from(stream_hz));
         self.stream_interval = Duration::from_nanos(1_000_000_000 / u64::from(stream_hz));
+        self.vsync.set_refresh(self.stream_interval);
         tracing::info!(stream_hz, "video presentation re-paced");
         let lead = crate::session::timeline::smooth_cushion_ms(stream_hz, self.priority);
         if let Some(plane) = self.audio_plane.as_deref().filter(|_| audio_rides_plane) {
@@ -321,11 +327,9 @@ impl VideoStage {
 
     /// Present one delivery or skip it. Owns AU reassembly, timeline, and timestamp mapping.
     pub fn submit(&mut self, frame: &WireFrame<'_>) -> SinkResult {
-        // Bench: a picture that opens an AU waits off the refresh boundary — see `vsync_lock`.
+        // Bench: a picture that opens an AU waits for its slot — see `vsync_lock`.
         if self.au_base_ns.is_none() {
-            if let Some(wait) = self.vsync.delay() {
-                std::thread::sleep(wait);
-            }
+            self.wait_for_slot(frame.pts_ns);
         }
         // AU with missing predecessor is undecodable; only reanchor clears it.
         let PartStep::Feed { partial, lost_parts } = self.parts.step(frame, self.caps.partial_au) else {
@@ -362,6 +366,23 @@ impl VideoStage {
         self.au_base_ns = None;
     }
 
+    /// Holds the picture stamped `pts_ns` until its slot on the refresh grid, when the lock runs. A
+    /// filler due a refresh before that slot is fed on the way: the picture came early for it.
+    fn wait_for_slot(&mut self, pts_ns: u64) {
+        self.slot = self.vsync.schedule(pts_ns);
+        // 0 is "off" to the overlay.
+        let hold_us = self.vsync.hold_us().map_or(0, |us| us.max(1));
+        self.stats.vsync_hold_us.store(hold_us, Ordering::Relaxed);
+        let Some(slot) = self.slot else {
+            return;
+        };
+        while let Some(due) = self.filler_due().filter(|&due| due + self.stream_interval / 2 <= slot) {
+            sleep_until(due);
+            self.feed_filler();
+        }
+        sleep_until(slot);
+    }
+
     /// When a filler picture is due (bench black-frame insertion), for the pump's wait.
     pub fn filler_due(&self) -> Option<Instant> {
         self.filler.map(|(at, _)| at)
@@ -388,12 +409,19 @@ impl VideoStage {
                 if self.blacks == 1 {
                     tracing::info!(bytes = picture.len(), "black frames: the first one fed");
                 }
-                let next = match filler {
-                    Filler::Black => Filler::Copy,
-                    Filler::Copy => Filler::Black,
+                // A copy goes out late in its refresh: it is there for a still scene, and a host
+                // picture that is a little late must find the slot free.
+                let (next, after) = match filler {
+                    Filler::Black => (Filler::Copy, self.stream_interval * 17 / 10),
+                    Filler::Copy => (Filler::Black, self.stream_interval * 3 / 10),
                 };
-                // A filler fed late (the thread was held up) does not make the next ones burst.
-                let at = (due + self.stream_interval).max(Instant::now());
+                // Behind (the thread was held up), whole cycles are skipped: no burst, and the
+                // fillers stay on the refresh grid.
+                let mut at = due + after;
+                let now = Instant::now();
+                while at < now {
+                    at += self.stream_interval * 2;
+                }
                 self.filler = Some((at, next));
             }
             Err(e) => tracing::warn!("filler picture refused: {e:#}"),
@@ -461,7 +489,9 @@ impl VideoStage {
                     black.note_fed(au);
                     if black_frame::armed() {
                         let now = Instant::now();
-                        self.filler = Some((now + self.stream_interval, Filler::Black));
+                        // Counted from the slot, so the black picture is on the refresh grid too.
+                        let from = self.slot.unwrap_or(now);
+                        self.filler = Some((from + self.stream_interval, Filler::Black));
                         self.filler_base = (base_ns, now);
                     }
                 }
@@ -488,6 +518,13 @@ impl VideoStage {
                 }
             }
         }
+    }
+}
+
+fn sleep_until(at: Instant) {
+    let left = at.saturating_duration_since(Instant::now());
+    if !left.is_zero() {
+        std::thread::sleep(left);
     }
 }
 

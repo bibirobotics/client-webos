@@ -433,6 +433,8 @@ struct Stream {
     dump_held: u32,
     /// Bench: the pad buttons of the black-frame-insertion chord (Back + L3 + RB) held right now.
     bfi_held: u32,
+    /// Bench: the pad buttons of the vsync-lock chord (Back + L3 + LB) held right now.
+    vsync_held: u32,
     /// Bench: black-frame insertion over the video (`bfi`).
     bfi: bfi::Bfi,
 

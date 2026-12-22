@@ -211,6 +211,7 @@ impl App {
             tap_up: None,
             dump_held: 0,
             bfi_held: 0,
+            vsync_held: 0,
             bfi: super::bfi::Bfi::new(),
             disconnect: ConfirmDialog::new(
                 pf_l10n::console::console_webos_stop_title(),

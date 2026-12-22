@@ -1,132 +1,248 @@
-//! Bench: keeps each picture's feed away from the panel's refresh boundary.
+//! Bench: feeds each picture at a fixed place on the panel's refresh grid.
 //!
 //! Under the latency intent NDL shows a picture at the first refresh after it is fed. Pictures
 //! that arrive close to a refresh land on one side of it or the other with the network's
 //! jitter, so a 60 fps stream on a 120 Hz panel shows one picture for one refresh and the next
 //! for three instead of two each: a judder. The panel's refresh grid is public: the kernel
-//! stamps the graphics plane's vsync, in `CLOCK_MONOTONIC`, in `/sys/class/graphics/fb0/vsync_event`
-//! (readable by the app, and on the same grid as the video plane).
+//! stamps the graphics plane's vsync, in `CLOCK_MONOTONIC`, in `vsync_event` (readable by the
+//! app, and on the same grid as the video plane).
 //!
-//! While on, the stage tracks the pictures' arrival phase on that grid, smoothed, and holds each
-//! picture by one constant delay that puts the smoothed phase at a chosen target. Jitter then
-//! spreads around the target, half a refresh from the boundary. The delay moves only when the
-//! phase drifts a quarter refresh off the target (the host's and the TV's clocks differ slightly),
-//! so it costs 0 to one refresh, about half a refresh on average.
+//! While on, each picture gets a release time instead of going out as it arrives:
+//!
+//! - its expected arrival is the host's stamp plus the smoothed transit time, which leaves the
+//!   network's jitter out;
+//! - its slot is the grid point (one per refresh, at the target phase) nearest that arrival plus
+//!   a hold of 0 to one refresh, itself moved slowly so that the slots stay centred;
+//! - a picture ahead of its slot waits for it; one behind goes out at once, which still makes the
+//!   same refresh unless it is most of a refresh late, and then it takes the next slot.
+//!
+//! The target sits just after the point where NDL takes a picture for the next refresh, which
+//! leaves late pictures almost a whole refresh. That point is not known: it was found by filming.
 //!
 //! - A `vsync_phase` file in the app directory turns it on: the target phase in microseconds
-//!   after the graphics vsync, `0` to one refresh. Missing, empty or `off`: off. It is read once
-//!   a second. Where NDL latches the video plane is not known, so the target is found by trial.
+//!   after the graphics vsync. `off`, alone or before the number, or no file: off. It is read once
+//!   a second.
+//! - The pad chord Create/Back + L3 + LB turns it on and off, and rewrites the file.
+//! - Black-frame insertion needs the grid, so the lock runs with it whatever the file says.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Once;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use super::black_frame;
 
 const FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_phase";
 // The jail mounts `/sys/devices`, not `/sys/class/graphics`.
 const VSYNC_EVENT: &str = "/sys/devices/virtual/graphics/fb0/vsync_event";
 const POLL: Duration = Duration::from_secs(1);
-/// The smoothing of the arrival phase: each picture moves the mean by this fraction of its offset.
-const SMOOTHING: i64 = 16;
+/// The target phase until the file names one: the best one filmed on a C1 at 120 Hz.
+const DEFAULT_TARGET_US: i64 = 2_900;
+/// Pictures the transit time and the hold are smoothed over.
+const SMOOTHING: i64 = 64;
+/// How far the hold may leave its range before the slots move by one refresh.
+const SLACK_NS: i64 = 1_000_000;
+/// A transit time this far off the smoothed one is a new situation, not jitter.
+const RESTART_NS: i64 = 100_000_000;
 
+/// The setting, shared by the file's reader, the pad chord and the video thread.
+static ON: AtomicBool = AtomicBool::new(false);
+static TARGET_US: AtomicI64 = AtomicI64::new(DEFAULT_TARGET_US);
+/// The stream's interval, which the refresh period is measured against.
+static NOMINAL_NS: AtomicI64 = AtomicI64::new(0);
 /// What the reader thread last saw. A read of `vsync_event` blocks until the next flip of the
 /// graphics plane, up to two refreshes, so the video thread never reads it itself.
-static TARGET_NS: AtomicI64 = AtomicI64::new(-1);
 static ANCHOR_NS: AtomicI64 = AtomicI64::new(0);
 static PERIOD_NS: AtomicI64 = AtomicI64::new(0);
 static READER: Once = Once::new();
 
+/// The pad chord: on or off, written to the file. Returns the toast.
+pub fn toggle_vsync_lock() -> String {
+    let on = !ON.load(Ordering::Relaxed);
+    let target = TARGET_US.load(Ordering::Relaxed);
+    let content = if on {
+        target.to_string()
+    } else {
+        format!("off {target}")
+    };
+    if let Err(e) = std::fs::write(FILE, content) {
+        tracing::warn!("vsync lock: could not save the setting: {e}");
+    }
+    ON.store(on, Ordering::Relaxed);
+    let text = match (on, black_frame::armed()) {
+        (true, _) => "Calage écran activé",
+        (false, true) => "Calage écran coupé (reste actif avec le BFI)",
+        (false, false) => "Calage écran coupé",
+    };
+    tracing::info!("vsync lock: {text}");
+    text.to_owned()
+}
+
+fn wanted() -> bool {
+    ON.load(Ordering::Relaxed) || black_frame::armed()
+}
+
 pub(super) struct VsyncLock {
-    /// The target phase on the vsync grid, when on.
-    target_ns: Option<i64>,
-    /// The smoothed arrival phase on the grid, before the delay.
-    mean_ns: Option<i64>,
-    delay_ns: i64,
+    slots: Slots,
+    /// Whether the last picture had a slot, for the log.
+    running: bool,
 }
 
 impl VsyncLock {
     pub(super) fn new(refresh: Duration) -> Self {
-        let nominal_ns = i64::try_from(refresh.as_nanos()).unwrap_or(8_333_333).max(1);
+        let lock = Self {
+            slots: Slots::default(),
+            running: false,
+        };
+        lock.set_refresh(refresh);
         READER.call_once(|| {
-            PERIOD_NS.store(nominal_ns, Ordering::Relaxed);
             let spawned = std::thread::Builder::new()
                 .name("vsync-lock".to_owned())
-                .spawn(move || read_forever(nominal_ns));
+                .spawn(read_forever);
             if let Err(e) = spawned {
                 tracing::warn!("vsync lock: no reader thread: {e}");
             }
         });
-        Self {
-            target_ns: None,
-            mean_ns: None,
-            delay_ns: 0,
+        lock
+    }
+
+    /// The stream's interval changed, and the refresh it is measured against with it.
+    pub(super) fn set_refresh(&self, refresh: Duration) {
+        let nominal = i64::try_from(refresh.as_nanos()).unwrap_or(8_333_333).max(1);
+        if NOMINAL_NS.swap(nominal, Ordering::Relaxed) != nominal {
+            PERIOD_NS.store(nominal, Ordering::Relaxed);
         }
     }
 
-    /// How long to hold the picture about to be fed, when on.
-    pub(super) fn delay(&mut self) -> Option<Duration> {
-        let target = Some(TARGET_NS.load(Ordering::Relaxed)).filter(|&ns| ns >= 0);
-        if target != self.target_ns {
-            tracing::info!(target_us = target.map(|ns| ns / 1000), "vsync lock: setting read");
-            self.target_ns = target;
-            self.mean_ns = None;
-        }
-        let target = target?;
-        let anchor = Some(ANCHOR_NS.load(Ordering::Relaxed)).filter(|&ns| ns > 0)?;
-        let period = PERIOD_NS.load(Ordering::Relaxed).max(1);
-        let phase = (monotonic_ns() - anchor).rem_euclid(period);
-        let mean = match self.mean_ns {
-            Some(mean) => (mean + wrap(phase - mean, period) / SMOOTHING).rem_euclid(period),
-            None => phase,
-        };
-        let fresh = self.mean_ns.is_none();
-        self.mean_ns = Some(mean);
-        if fresh || wrap(mean + self.delay_ns - target, period).abs() > period / 4 {
-            self.delay_ns = (target - mean).rem_euclid(period);
+    /// When to feed the picture stamped `pts_ns` that just arrived, when on. In the past for a
+    /// picture that is late for its slot but still makes the refresh.
+    pub(super) fn schedule(&mut self, pts_ns: u64) -> Option<Instant> {
+        let anchor = ANCHOR_NS.load(Ordering::Relaxed);
+        let running = wanted() && anchor > 0;
+        if running != self.running {
+            self.running = running;
+            self.slots = Slots::default();
             tracing::info!(
-                phase_us = mean / 1000,
-                target_us = target / 1000,
-                delay_us = self.delay_ns / 1000,
-                period_ns = period,
-                "vsync lock: delay set"
+                target_us = TARGET_US.load(Ordering::Relaxed),
+                "vsync lock: running={running}"
             );
         }
-        u64::try_from(self.delay_ns)
-            .ok()
-            .filter(|&ns| ns > 0)
-            .map(Duration::from_nanos)
+        if !running {
+            return None;
+        }
+        let period = PERIOD_NS.load(Ordering::Relaxed).max(1);
+        let grid = anchor + TARGET_US.load(Ordering::Relaxed) * 1000;
+        let (at, now) = (Instant::now(), monotonic_ns());
+        let slot = self.slots.next(now, i64::try_from(pts_ns).ok()?, grid, period);
+        let ahead = Duration::from_nanos((slot - now).unsigned_abs());
+        if slot >= now {
+            Some(at + ahead)
+        } else {
+            at.checked_sub(ahead)
+        }
+    }
+
+    /// The hold a picture on time gets, in µs, when on.
+    pub(super) fn hold_us(&self) -> Option<u32> {
+        self.running
+            .then(|| u32::try_from(self.slots.hold_ns.max(0) / 1000).unwrap_or(0))
     }
 }
 
-/// The reader thread: the setting and, while on, a vsync stamp, once per [`POLL`].
-fn read_forever(nominal_ns: i64) {
-    // The stamp the period is measured from, kept until one comes a second or more later.
-    let mut first: Option<i64> = None;
+/// The release times, in plain numbers: `CLOCK_MONOTONIC` ns, but for the host's stamps.
+#[derive(Default)]
+struct Slots {
+    /// Pictures the averages hold, up to [`SMOOTHING`].
+    seen: i64,
+    /// The smoothed arrival less the host's stamp: the transit time plus the clocks' offset.
+    transit_ns: i64,
+    /// From a picture's expected arrival to its slot.
+    hold_ns: i64,
+}
+
+impl Slots {
+    /// The slot of the picture stamped `pts` that arrived at `now`. `grid` is any grid point.
+    fn next(&mut self, now: i64, pts: i64, grid: i64, period: i64) -> i64 {
+        let off = (now - pts) - self.transit_ns;
+        if self.seen == 0 || off.abs() > RESTART_NS {
+            self.seen = 0;
+            self.transit_ns = now - pts;
+            self.hold_ns = (grid - now).rem_euclid(period);
+        } else {
+            self.transit_ns += off.clamp(-period, period) / (self.seen + 1);
+        }
+        self.seen = (self.seen + 1).min(SMOOTHING - 1);
+
+        let expected = pts + self.transit_ns;
+        let mut slot = expected + self.hold_ns;
+        slot += wrap(grid - slot, period);
+        self.hold_ns += (slot - expected - self.hold_ns) / SMOOTHING;
+        // The clocks drift apart: every few minutes the slots owe or gain one refresh.
+        let shift = if self.hold_ns < -SLACK_NS {
+            period
+        } else if self.hold_ns > period + SLACK_NS {
+            -period
+        } else {
+            0
+        };
+        if shift != 0 {
+            self.hold_ns += shift;
+            slot += shift;
+            tracing::info!(hold_us = self.hold_ns / 1000, "vsync lock: slots moved by one refresh");
+        }
+        // Too late for its refresh: the next grid point still ahead, or just gone.
+        let late = now - slot;
+        if late > period * 85 / 100 {
+            slot += (late + period * 15 / 100) / period * period;
+        }
+        slot
+    }
+}
+
+/// The reader thread: the setting and, while the lock is wanted, a vsync stamp, once per [`POLL`].
+fn read_forever() {
+    let mut seen: Option<String> = None;
+    // The stamp the period is measured from, and the nominal period it was read under.
+    let mut first: Option<(i64, i64)> = None;
     loop {
-        let target = std::fs::read_to_string(FILE)
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .filter(|&us| us >= 0)
-            .map_or(-1, |us| (us * 1000).rem_euclid(nominal_ns));
-        TARGET_NS.store(target, Ordering::Relaxed);
-        if target >= 0 {
+        let content = std::fs::read_to_string(FILE).unwrap_or_default().trim().to_owned();
+        if seen.as_deref() != Some(content.as_str()) {
+            let (on, target) = parse_setting(&content);
+            tracing::info!(on, target_us = target, "vsync lock: setting read");
+            TARGET_US.store(target, Ordering::Relaxed);
+            ON.store(on, Ordering::Relaxed);
+            seen = Some(content);
+        }
+        if wanted() {
             if let Some(stamp) = read_vsync() {
                 ANCHOR_NS.store(stamp, Ordering::Relaxed);
+                let nominal = NOMINAL_NS.load(Ordering::Relaxed).max(1);
                 match first {
-                    Some(old) if stamp - old > 1_000_000_000 => {
-                        let span = stamp - old;
-                        let period = span / ((span + nominal_ns / 2) / nominal_ns);
+                    Some((from, under)) if under == nominal => {
+                        let span = stamp - from;
                         // Two stamps far enough apart that the refresh count is certain.
-                        if (period - nominal_ns).abs() < nominal_ns / 1000 {
-                            PERIOD_NS.store(period, Ordering::Relaxed);
+                        if span > 1_000_000_000 {
+                            let period = span / ((span + nominal / 2) / nominal);
+                            if (period - nominal).abs() < nominal / 1000 {
+                                PERIOD_NS.store(period, Ordering::Relaxed);
+                            }
                         }
                     }
-                    Some(_) => {}
-                    None => first = Some(stamp),
+                    _ => first = Some((stamp, nominal)),
                 }
             }
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// Whether the file's content is on, and its target phase in µs.
+fn parse_setting(content: &str) -> (bool, i64) {
+    let number = content
+        .split_whitespace()
+        .find_map(|word| word.parse::<i64>().ok())
+        .filter(|&us| us >= 0);
+    let on = number.is_some() && !content.starts_with("off");
+    (on, number.unwrap_or(DEFAULT_TARGET_US))
 }
 
 /// `x` brought into a half period either side of zero.
@@ -155,11 +271,55 @@ fn monotonic_ns() -> i64 {
 mod tests {
     use super::*;
 
+    const REFRESH: i64 = 8_333_333;
+
     #[test]
     fn wraps_into_half_a_period() {
         assert_eq!(wrap(1, 10), 1);
         assert_eq!(wrap(6, 10), -4);
         assert_eq!(wrap(-6, 10), 4);
         assert_eq!(wrap(5, 10), 5);
+    }
+
+    #[test]
+    fn reads_the_setting() {
+        assert_eq!(parse_setting("2900"), (true, 2900));
+        assert_eq!(parse_setting("off 2600"), (false, 2600));
+        assert_eq!(parse_setting("off"), (false, DEFAULT_TARGET_US));
+        assert_eq!(parse_setting(""), (false, DEFAULT_TARGET_US));
+        assert_eq!(parse_setting("-5"), (false, DEFAULT_TARGET_US));
+    }
+
+    /// Arrivals 3 ms either side of a refresh boundary still go out exactly two refreshes apart.
+    #[test]
+    fn jittered_pictures_get_evenly_spaced_slots() {
+        let jitter = [0, 2_500_000, -1_500_000, 3_000_000, -3_000_000, 1_000_000, -2_000_000];
+        for phase in 0..8 {
+            let mut slots = Slots::default();
+            let mut last = None;
+            for i in 0..600_i64 {
+                let pts = i * 2 * REFRESH;
+                let now = pts + 50_000_000 + phase * 1_000_000 + jitter[i as usize % jitter.len()];
+                let slot = slots.next(now, pts, 2_900_000, REFRESH);
+                assert_eq!((slot - 2_900_000).rem_euclid(REFRESH), 0);
+                // The averages have filled.
+                if i > 200 {
+                    assert_eq!(slot - last.unwrap_or(slot), 2 * REFRESH, "phase {phase}, picture {i}");
+                }
+                last = Some(slot);
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_too_late_for_its_refresh_takes_the_next_slot() {
+        let mut slots = Slots::default();
+        for i in 0..100_i64 {
+            slots.next(i * 2 * REFRESH, i * 2 * REFRESH, 0, REFRESH);
+        }
+        let due = 100 * 2 * REFRESH;
+        assert_eq!(slots.next(due + 3_000_000, due, 0, REFRESH), due);
+        let due = 101 * 2 * REFRESH;
+        assert_eq!(slots.next(due + 8_000_000, due, 0, REFRESH), due + REFRESH);
     }
 }
