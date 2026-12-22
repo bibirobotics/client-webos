@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Just under the TV's audio server at -11, and well under SDL's audio thread at -20.
 const NICE: i32 = -10;
+/// The kernel's lowest.
+const LOWEST: i32 = 19;
 
 /// The names' starts, as `comm` has them (15 bytes): the app's own threads with the video pump, the
 /// transport, the demuxer, the vsync reader, and NDL's feed and decode threads.
@@ -21,6 +23,15 @@ const NAMES: [&str; 5] = ["punktfunk", "tokio-rt-worker", "vsync-lock", "video-s
 
 fn wanted(comm: &str) -> bool {
     NAMES.iter().any(|name| comm.starts_with(name))
+}
+
+/// Puts the calling thread behind all the others. For work the picture must not wait for: a thread
+/// starts at the priority of the one that spawned it, which may be a raised one.
+pub fn lower_this_thread() {
+    // SAFETY: no pointers; 0 is the calling thread.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, LOWEST) } != 0 {
+        tracing::warn!("thread priority: {}", std::io::Error::last_os_error());
+    }
 }
 
 /// Raises every streaming thread running now. Logs when their number changes.

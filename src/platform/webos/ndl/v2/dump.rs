@@ -15,8 +15,8 @@
 //! (counted in the log), never the frame: every file is touched on threads of the dump's own, one
 //! that waits for requests ([`watch`]) and one that writes. That one pushes each MB out to the
 //! flash as it goes ([`Steady`]): left to pile up in memory, they went out all at once and froze
-//! the picture for up to a second. Every start and stop leaves a line for the stream's toast
-//! ([`take_notice`]).
+//! the picture for up to a second. Both run at the lowest priority. Every start and stop leaves a
+//! line for the stream's toast ([`take_notice`]).
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::platform::webos::priority::lower_this_thread;
 
 const DIR: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos";
 const MAX_SECS: u64 = 120;
@@ -182,6 +184,7 @@ fn open(secs: u64, total: u64) -> Option<Active> {
     std::thread::Builder::new()
         .name("stream-dump".into())
         .spawn(move || {
+            lower_this_thread();
             let mut n: u64 = 0;
             // Until the sender is dropped, which leaves what is queued to be written first.
             while let Ok(r) = rx.recv() {
@@ -236,6 +239,7 @@ fn poll_files() -> Option<u64> {
 
 /// Answers the requests, for as long as the app runs.
 fn watch() {
+    lower_this_thread();
     delete_recordings();
     loop {
         let running = state().active.is_some();
