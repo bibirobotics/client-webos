@@ -3,7 +3,7 @@
 //! The encoder gives each picture the bitrate divided by the stream's refresh rate, so a 60 fps
 //! game on a 120 Hz stream spends half the bitrate and its busy pictures get half the bits. While
 //! pictures come at half the rate or less, the host is asked for twice the bitrate, up to
-//! [`CEILING_KBPS`]; the wire then carries what was set. The encoder takes the change in place,
+//! [`CEILING_KBPS`]; the wire then carries half of that. The encoder takes the change in place,
 //! without a keyframe.
 //!
 //! Going back is quick, a few pictures: at the full rate the raised one could overrun the link.
@@ -17,9 +17,9 @@ pub(super) const OFF_FILE: &str = "/media/developer/apps/usr/palm/applications/i
 /// Whether [`OFF_FILE`] is there.
 pub(super) static OFF: AtomicBool = AtomicBool::new(false);
 
-/// Half of it is what the wire carries: 150 Mbps, which both the Wi-Fi and a USB adapter of a C1
-/// took without a loss.
-const CEILING_KBPS: u32 = 300_000;
+/// Half of it is what the wire carries. Filmed on a C1 at 300 Mbps, the heavier pictures came late for
+/// their refresh and 2 a second stayed one too long, against 0.3 at 150; the input lag was the same.
+const CEILING_KBPS: u32 = 250_000;
 /// How long pictures stay spaced before the rate goes up, and between two asks.
 const SETTLE_NS: u64 = 2_000_000_000;
 /// Close pictures in a row that bring the rate back. A late one makes a single short interval.
@@ -97,7 +97,7 @@ mod tests {
     fn half_rate_doubles_once_and_full_rate_goes_back_at_once() {
         let (mut boost, mut now, mut live) = (Boost::default(), 0, 150_000);
         assert!(feed(&mut boost, &mut now, &mut live, 150_000, 17, 100).is_empty());
-        assert_eq!(feed(&mut boost, &mut now, &mut live, 150_000, 17, 200), [300_000]);
+        assert_eq!(feed(&mut boost, &mut now, &mut live, 150_000, 17, 200), [250_000]);
         assert_eq!(feed(&mut boost, &mut now, &mut live, 150_000, 8, 4), [150_000]);
         assert!(feed(&mut boost, &mut now, &mut live, 150_000, 8, 500).is_empty());
     }
@@ -106,7 +106,7 @@ mod tests {
     fn a_late_picture_changes_nothing() {
         let (mut boost, mut now, mut live) = (Boost::default(), 0, 150_000);
         feed(&mut boost, &mut now, &mut live, 150_000, 17, 200);
-        assert_eq!(live, 300_000);
+        assert_eq!(live, 250_000);
         for _ in 0..50 {
             assert!(feed(&mut boost, &mut now, &mut live, 150_000, 26, 1).is_empty());
             assert!(feed(&mut boost, &mut now, &mut live, 150_000, 8, 1).is_empty());
@@ -118,8 +118,8 @@ mod tests {
     fn the_ceiling_holds_and_never_lowers_a_pick() {
         for (set, expected) in [
             (100_000, vec![200_000]),
-            (250_000, vec![300_000]),
-            (300_000, vec![]),
+            (200_000, vec![250_000]),
+            (250_000, vec![]),
             (320_000, vec![]),
         ] {
             let (mut boost, mut now, mut live) = (Boost::default(), 0, set);
