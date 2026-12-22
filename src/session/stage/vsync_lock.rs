@@ -20,8 +20,8 @@
 //! leaves late pictures almost a whole refresh. That point is not known: it was found by filming.
 //!
 //! - A `vsync_phase` file in the app directory turns it on: the target phase in microseconds
-//!   after the graphics vsync. `off`, alone or before the number, or no file: off. It is read once
-//!   a second.
+//!   after the graphics vsync. `off`, alone or before the number, or no file: off. It is read four
+//!   times a second.
 //! - The pad chord Create/Back + L3 + LB turns it on and off, and rewrites the file.
 //! - Black-frame insertion needs the grid, so the lock runs with it whatever the file says.
 
@@ -34,7 +34,7 @@ use super::black_frame;
 const FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_phase";
 // The jail mounts `/sys/devices`, not `/sys/class/graphics`.
 const VSYNC_EVENT: &str = "/sys/devices/virtual/graphics/fb0/vsync_event";
-const POLL: Duration = Duration::from_secs(1);
+const POLL: Duration = Duration::from_millis(250);
 /// The target phase until the file names one: the best one filmed on a C1 at 120 Hz.
 const DEFAULT_TARGET_US: i64 = 2_900;
 /// Pictures the transit time and the hold are smoothed over.
@@ -201,8 +201,8 @@ impl Slots {
 /// The reader thread: the setting and, while the lock is wanted, a vsync stamp, once per [`POLL`].
 fn read_forever() {
     let mut seen: Option<String> = None;
-    // The stamp the period is measured from, and the nominal period it was read under.
-    let mut first: Option<(i64, i64)> = None;
+    // The stamp before this one, and the nominal period it was read under.
+    let mut last: Option<(i64, i64)> = None;
     loop {
         let content = std::fs::read_to_string(FILE).unwrap_or_default().trim().to_owned();
         if seen.as_deref() != Some(content.as_str()) {
@@ -216,23 +216,30 @@ fn read_forever() {
             if let Some(stamp) = read_vsync() {
                 ANCHOR_NS.store(stamp, Ordering::Relaxed);
                 let nominal = NOMINAL_NS.load(Ordering::Relaxed).max(1);
-                match first {
-                    Some((from, under)) if under == nominal => {
-                        let span = stamp - from;
-                        // Two stamps far enough apart that the refresh count is certain.
-                        if span > 1_000_000_000 {
-                            let period = span / ((span + nominal / 2) / nominal);
-                            if (period - nominal).abs() < nominal / 1000 {
-                                PERIOD_NS.store(period, Ordering::Relaxed);
-                            }
-                        }
+                if let Some((from, _)) = last.filter(|&(_, under)| under == nominal) {
+                    if let Some(period) = measured_period(stamp - from, nominal) {
+                        PERIOD_NS.store(period, Ordering::Relaxed);
                     }
-                    _ => first = Some((stamp, nominal)),
                 }
+                last = Some((stamp, nominal));
             }
+        } else {
+            last = None;
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// The refresh period from the time between two stamps, one [`POLL`] apart. The panel is not at its
+/// nominal rate: a C1 ran at 119.41 to 120.48 Hz from one launch to the next, steady within each, and
+/// 0.2 % is 2 ms of drift a second. `None` when the refreshes between the stamps cannot be counted
+/// for certain.
+fn measured_period(span: i64, nominal: i64) -> Option<i64> {
+    if !(100_000_000..700_000_000).contains(&span) {
+        return None;
+    }
+    let period = span / ((span + nominal / 2) / nominal);
+    ((period - nominal).abs() < nominal * 6 / 1000).then_some(period)
 }
 
 /// Whether the file's content is on, and its target phase in µs.
@@ -288,6 +295,17 @@ mod tests {
         assert_eq!(parse_setting("off"), (false, DEFAULT_TARGET_US));
         assert_eq!(parse_setting(""), (false, DEFAULT_TARGET_US));
         assert_eq!(parse_setting("-5"), (false, DEFAULT_TARGET_US));
+    }
+
+    #[test]
+    fn measures_a_panel_off_its_nominal_rate() {
+        // 32 refreshes at 120.230 Hz, then 16 double ones at 119.408 Hz under a 60 Hz stream.
+        assert_eq!(measured_period(32 * 8_317_392, REFRESH), Some(8_317_392));
+        assert_eq!(measured_period(16 * 16_749_296, 16_666_666), Some(16_749_296));
+        // Half a period too many: not a whole count.
+        assert_eq!(measured_period(16 * 16_666_666 + REFRESH, 16_666_666), None);
+        // Too far apart to count.
+        assert_eq!(measured_period(1_000_000_000, REFRESH), None);
     }
 
     /// Arrivals 3 ms either side of a refresh boundary still go out exactly two refreshes apart.
