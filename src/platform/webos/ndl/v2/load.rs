@@ -74,7 +74,7 @@ impl NdlVideo {
     /// its width, 2 or 6. The budget is how long the load waits for `LOADCOMPLETED` before
     /// starting the stream unconfirmed — see [`super::super::AUDIO_PRIME_BUDGET`] and
     /// [`super::super::AUDIO_PROVE_BUDGET`]. The audio request itself is a probe: it fails silently on
-    /// unsupported models, which retries video-only.
+    /// unsupported models, which retries it once, then video-only.
     ///
     /// `threshold` is the render-queue threshold, from [`drop_threshold`].
     #[allow(clippy::too_many_arguments)]
@@ -107,17 +107,20 @@ impl NdlVideo {
             // Hard `Err` is still answered here: no handle to defer with. Unload before retry
             // (failed load may hold decoder resources); snapshot precedes attempt, so settle
             // can't wait out an already-spent UNLOADCOMPLETED.
-            let unloads_before = super::super::unload_count();
-            match Self::try_load(fns, video, Some(budget), plane_channels, threshold) {
-                Ok(loaded) => return Ok(loaded),
-                // WARN: video-only load streams unpaced (#188), every symptom misattributed.
-                Err(e) => tracing::warn!(
-                    "NDL audio-enabled load failed ({e:#}) — retrying video-only, the picture will not be paced"
-                ),
+            //
+            // Asked twice: a session opened on the heels of another finds the decoder still
+            // held and is refused, on a set that takes the same load once that one has let go.
+            for retry in ["asking once more", "retrying video-only, the picture will not be paced"] {
+                let unloads_before = super::super::unload_count();
+                match Self::try_load(fns, video, Some(budget), plane_channels, threshold) {
+                    Ok(loaded) => return Ok(loaded),
+                    // WARN: video-only load streams unpaced (#188), every symptom misattributed.
+                    Err(e) => tracing::warn!("NDL audio-enabled load failed ({e:#}) — {retry}"),
+                }
+                fns.unload();
+                // Rejected load's callbacks indistinguishable from retry's; let them land first.
+                settle_before_retry(unloads_before);
             }
-            fns.unload();
-            // Rejected load's callbacks indistinguishable from retry's; let them land first.
-            settle_before_retry(unloads_before);
         }
         Self::try_load(fns, video, None, plane_channels, threshold)
     }
