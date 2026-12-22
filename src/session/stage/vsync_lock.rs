@@ -22,8 +22,8 @@
 //! after the graphics vsync, spread from 2.5 to 4.5 ms.
 //!
 //! - A `vsync_phase` file in the app directory turns it on: the target phase in microseconds
-//!   after the graphics vsync. `off`, alone or before the number, or no file: off. It is read four
-//!   times a second.
+//!   after the graphics vsync, then, if wanted, the one under black-frame insertion. `off`, alone or
+//!   before the numbers, or no file: off. It is read four times a second.
 //! - The pad chord Create/Back + L3 + LB turns it on and off, and rewrites the file.
 //! - A panel that stays off its nominal rate is told to the user, lock or no lock ([`RateWatch`]):
 //!   the stream cannot fit it, and a restart of the TV has brought it back.
@@ -45,6 +45,10 @@ const POLL: Duration = Duration::from_millis(250);
 const PRIORITY_TURNS: u32 = 20;
 /// The target phase until the file names one: the best one filmed on a C1 at 120 Hz.
 const DEFAULT_TARGET_US: i64 = 6_500;
+/// The same under black-frame insertion, where black is fed a refresh after each picture: NDL drops a
+/// picture it has not taken by then. Filmed on a C1, breaks in the alternation per second: 5.4 at
+/// 4500 µs, 0.2 at 5500, 0.5 at 6500 and 1.2 at 7500.
+const DEFAULT_LIT_TARGET_US: i64 = 5_500;
 /// Pictures the transit time and the hold are smoothed over.
 const SMOOTHING: i64 = 64;
 /// How far off its ideal time a slot may be, in hundredths of a refresh, before the cadence gives
@@ -77,6 +81,7 @@ const STREAM_IDLE_NS: i64 = 2_000_000_000;
 /// The setting, shared by the file's reader, the pad chord and the video thread.
 static ON: AtomicBool = AtomicBool::new(false);
 static TARGET_US: AtomicI64 = AtomicI64::new(DEFAULT_TARGET_US);
+static LIT_TARGET_US: AtomicI64 = AtomicI64::new(DEFAULT_LIT_TARGET_US);
 /// The stream's interval, which the refresh period is measured against.
 static NOMINAL_NS: AtomicI64 = AtomicI64::new(0);
 /// What the reader thread last saw. A read of `vsync_event` blocks until the next flip of the
@@ -97,12 +102,11 @@ pub fn take_panel_notice() -> Option<String> {
 /// The pad chord: on or off, written to the file. Returns the toast.
 pub fn toggle_vsync_lock() -> String {
     let on = !ON.load(Ordering::Relaxed);
-    let target = TARGET_US.load(Ordering::Relaxed);
-    let content = if on {
-        target.to_string()
-    } else {
-        format!("off {target}")
-    };
+    let content = setting(
+        on,
+        TARGET_US.load(Ordering::Relaxed),
+        LIT_TARGET_US.load(Ordering::Relaxed),
+    );
     if let Err(e) = std::fs::write(FILE, content) {
         tracing::warn!("vsync lock: could not save the setting: {e}");
     }
@@ -114,6 +118,12 @@ pub fn toggle_vsync_lock() -> String {
     };
     tracing::info!("vsync lock: {text}");
     text.to_owned()
+}
+
+/// The target phase in force, in µs.
+fn target_us(lit: bool) -> i64 {
+    let target = if lit { &LIT_TARGET_US } else { &TARGET_US };
+    target.load(Ordering::Relaxed)
 }
 
 fn wanted() -> bool {
@@ -181,7 +191,7 @@ impl VsyncLock {
             self.lit = lit;
             self.slots = Slots::default();
             tracing::info!(
-                target_us = TARGET_US.load(Ordering::Relaxed),
+                target_us = target_us(lit),
                 "vsync lock: running={running} every_other={lit}"
             );
         }
@@ -189,7 +199,7 @@ impl VsyncLock {
             return None;
         }
         let period = PERIOD_NS.load(Ordering::Relaxed).max(1);
-        let point = anchor + TARGET_US.load(Ordering::Relaxed) * 1000;
+        let point = anchor + target_us(lit) * 1000;
         let grid = if lit {
             Grid::lit(point, period)
         } else {
@@ -214,7 +224,7 @@ impl VsyncLock {
         let (from, now) = (Instant::now(), monotonic_ns());
         let ahead = i64::try_from(at.saturating_duration_since(from).as_nanos()).unwrap_or(0);
         let behind = i64::try_from(from.saturating_duration_since(at).as_nanos()).unwrap_or(0);
-        let point = anchor + TARGET_US.load(Ordering::Relaxed) * 1000;
+        let point = anchor + target_us(self.lit) * 1000;
         shifted(at, wrap(point - (now + ahead - behind), period)).unwrap_or(at)
     }
 
@@ -380,9 +390,15 @@ fn read_forever() {
     loop {
         let content = std::fs::read_to_string(FILE).unwrap_or_default().trim().to_owned();
         if seen.as_deref() != Some(content.as_str()) {
-            let (on, target) = parse_setting(&content);
-            tracing::info!(on, target_us = target, "vsync lock: setting read");
+            let (on, target, lit_target) = parse_setting(&content);
+            tracing::info!(
+                on,
+                target_us = target,
+                lit_target_us = lit_target,
+                "vsync lock: setting read"
+            );
             TARGET_US.store(target, Ordering::Relaxed);
+            LIT_TARGET_US.store(lit_target, Ordering::Relaxed);
             ON.store(on, Ordering::Relaxed);
             seen = Some(content);
         }
@@ -444,14 +460,30 @@ fn measured_period(span: i64, nominal: i64) -> Option<i64> {
     ((period - nominal).abs() < nominal * 12 / 1000).then_some(period)
 }
 
-/// Whether the file's content is on, and its target phase in µs.
-fn parse_setting(content: &str) -> (bool, i64) {
-    let number = content
+/// Whether the file's content is on, and its target phases in µs: without and with black frames.
+fn parse_setting(content: &str) -> (bool, i64, i64) {
+    let mut numbers = content
         .split_whitespace()
-        .find_map(|word| word.parse::<i64>().ok())
+        .filter_map(|word| word.parse::<i64>().ok())
         .filter(|&us| us >= 0);
+    let number = numbers.next();
     let on = number.is_some() && !content.starts_with("off");
-    (on, number.unwrap_or(DEFAULT_TARGET_US))
+    (
+        on,
+        number.unwrap_or(DEFAULT_TARGET_US),
+        numbers.next().unwrap_or(DEFAULT_LIT_TARGET_US),
+    )
+}
+
+/// The file's content for a setting: [`parse_setting`] backwards. The second phase is left out while
+/// it is the default, so that a later version's default applies.
+fn setting(on: bool, target: i64, lit_target: i64) -> String {
+    let off = if on { "" } else { "off " };
+    if lit_target == DEFAULT_LIT_TARGET_US {
+        format!("{off}{target}")
+    } else {
+        format!("{off}{target} {lit_target}")
+    }
 }
 
 /// `x` brought into a half period either side of zero.
@@ -492,11 +524,18 @@ mod tests {
 
     #[test]
     fn reads_the_setting() {
-        assert_eq!(parse_setting("2900"), (true, 2900));
-        assert_eq!(parse_setting("off 2600"), (false, 2600));
-        assert_eq!(parse_setting("off"), (false, DEFAULT_TARGET_US));
-        assert_eq!(parse_setting(""), (false, DEFAULT_TARGET_US));
-        assert_eq!(parse_setting("-5"), (false, DEFAULT_TARGET_US));
+        const LIT: i64 = DEFAULT_LIT_TARGET_US;
+        assert_eq!(parse_setting("2900"), (true, 2900, LIT));
+        assert_eq!(parse_setting("2900 5000"), (true, 2900, 5000));
+        assert_eq!(parse_setting("off 2600"), (false, 2600, LIT));
+        assert_eq!(parse_setting("off 2600 5000"), (false, 2600, 5000));
+        assert_eq!(parse_setting("off"), (false, DEFAULT_TARGET_US, LIT));
+        assert_eq!(parse_setting(""), (false, DEFAULT_TARGET_US, LIT));
+        assert_eq!(parse_setting("-5"), (false, DEFAULT_TARGET_US, LIT));
+        for kept in ["2900", "2900 5000", "off 2600", "off 2600 5000"] {
+            let (on, target, lit) = parse_setting(kept);
+            assert_eq!(setting(on, target, lit), kept);
+        }
     }
 
     #[test]
