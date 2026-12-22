@@ -47,7 +47,7 @@ jobs:
       - name: Cache cargo registry/git/target
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ github.repository }}-armv7-unknown-linux-gnueabi
+          key: ${{ github.repository }}-armv7-unknown-linux-gnueabi-${{ hashFiles('scripts/raise-bitrate-ceiling.sh') }}
           workspaces: |
             . -> target
             . -> target-clippy
@@ -64,6 +64,9 @@ jobs:
         uses: arduino/setup-task@v3
         with:
           version: 3
+
+      - name: Raise the manual bitrate ceiling to 300 Mbps
+        run: bash scripts/raise-bitrate-ceiling.sh
 
       - name: Lint (rustfmt + clippy)
         run: task lint

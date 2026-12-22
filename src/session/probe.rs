@@ -56,8 +56,8 @@ fn handshake_only(
 /// fourfold mostly measures the access point's drop policy and costs the measurement its
 /// own result message.
 ///
-/// The target is chosen against what the answer can actually be *used* for: the bitrate
-/// slider caps at `core::model::BITRATE_MAX_KBPS` (200 Mbps) and the recommendation is 70 % of
+/// The target is chosen against what the answer can actually be *used* for:
+/// an Automatic session caps at `core::model::BITRATE_MAX_KBPS` (200 Mbps) and the advice is 70 % of
 /// measured, so anything above ~285 Mbps already produces an identical clamped
 /// recommendation. 320 Mbps stays above that — it can still detect any ceiling that
 /// would change the advice — while keeping the overshoot bounded. Measured on a G5
