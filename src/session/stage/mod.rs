@@ -259,9 +259,9 @@ impl VideoStage {
         self.pacing.take_trace()
     }
 
-    /// The host now delivers `stream_hz` on this load: the dial's Refresh row changes the rate
-    /// without a new format, so nothing reloads. Re-paces the video and, for a plane carrying the
-    /// stream's audio, raises its lead to the new Smoothness budget when that is larger.
+    /// The host now delivers `stream_hz` on this load: one no rate change reloads (v1, or not
+    /// H.265). Re-paces the video and, for a plane carrying the stream's audio, raises its lead to
+    /// the new Smoothness budget when that is larger.
     pub fn set_stream_hz(&mut self, stream_hz: u32, audio_rides_plane: bool) {
         let stream_hz = stream_hz.max(1);
         self.pacing.set_source_interval(1_000_000_000 / u64::from(stream_hz));

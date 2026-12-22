@@ -64,12 +64,18 @@ impl Tick {
 /// Spacing of the keyframe asks while a reload waits for one.
 const RELOAD_ASK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// NDL's drop threshold as this load has it. It only changes with a load, and black-frame insertion
-/// needs its own (`ndl::drop_threshold`), so turning that on or off mid-stream reloads the decoder.
+/// What only a load can set, as this one has it: a change mid-stream reloads the decoder.
+///
+/// - NDL's drop threshold: black-frame insertion needs its own (`ndl::drop_threshold`).
+/// - The stream's rate: a v2 decoder loaded on a 60 Hz stream and then fed 120 Hz stutters on a C1
+///   until it is loaded again, though the TV reports 120 Hz either way.
 pub(super) struct Threshold {
     black_frames: bool,
     loaded: Option<i32>,
-    /// The load has another threshold than wanted.
+    /// The stream's rate when last looked at, and the one the load opened on.
+    hz: u32,
+    loaded_hz: u32,
+    /// The load has another threshold or rate than wanted.
     stale: bool,
     /// When a keyframe was last asked for, while the load is the wrong one.
     asked: Option<Instant>,
@@ -79,9 +85,12 @@ impl Threshold {
     /// The one a load of the live format wants now.
     pub(super) fn wanted(client: &NativeClient) -> Self {
         let black_frames = Self::black_frames(client);
+        let hz = client.mode().refresh_hz;
         Self {
             black_frames,
             loaded: ndl::drop_threshold(black_frames),
+            hz,
+            loaded_hz: hz,
             stale: false,
             asked: None,
         }
@@ -93,21 +102,28 @@ impl Threshold {
 
     /// Insertion writes H.265 only, and only v2 has a threshold.
     fn black_frames(client: &NativeClient) -> bool {
-        client.video_format().codec == punktfunk_core::quic::CODEC_HEVC
-            && matches!(device::ndl_generation(), NdlGeneration::V2)
-            && alternates_at(client.mode().refresh_hz)
+        Self::reloads(client) && alternates_at(client.mode().refresh_hz)
     }
 
-    /// Whether to end the load on `frame`: insertion changed, the threshold with it, and a new load
-    /// can start here. Asks for the keyframe it needs until then.
+    /// Whether a load of the live format can be told to end: on v2, at an H.265 keyframe, the only
+    /// one [`opens_on_idr`] knows.
+    fn reloads(client: &NativeClient) -> bool {
+        client.video_format().codec == punktfunk_core::quic::CODEC_HEVC
+            && matches!(device::ndl_generation(), NdlGeneration::V2)
+    }
+
+    /// Whether to end the load on `frame`: insertion changed, the threshold with it, or the rate did,
+    /// and a new load can start here. Asks for the keyframe it needs until then.
     fn reload_on(&mut self, client: &NativeClient, frame: &punktfunk_core::session::Frame) -> bool {
         let black_frames = Self::black_frames(client);
-        if black_frames != self.black_frames {
+        let hz = client.mode().refresh_hz;
+        if black_frames != self.black_frames || hz != self.hz {
             self.black_frames = black_frames;
+            self.hz = hz;
             let wanted = ndl::drop_threshold(black_frames);
             // Back to what is loaded before the keyframe came: nothing to do.
             self.asked = None;
-            self.stale = wanted != self.loaded;
+            self.stale = wanted != self.loaded || (hz != self.loaded_hz && Self::reloads(client));
         }
         if !self.stale {
             return false;
@@ -230,7 +246,7 @@ impl VideoPump {
                     break;
                 }
                 Ok(frame) if self.threshold.reload_on(&self.client, &frame) => {
-                    tracing::info!("video pump ending: black-frame insertion changed, another drop threshold");
+                    tracing::info!("video pump ending: another drop threshold or stream rate than the load's");
                     *self.reformat.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
                     break;
                 }

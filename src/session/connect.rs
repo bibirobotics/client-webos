@@ -98,7 +98,7 @@ impl Connected {
     }
 
     /// Keeps NDL decoding across the host's format changes; the stream loop calls it every tick.
-    /// Reloads on a frame in a new format or once black-frame insertion needs another load, and asks the host for another codec when the decoder
+    /// Reloads on a frame in a new format or once black-frame insertion or the stream's rate needs another load, and asks the host for another codec when the decoder
     /// dies. `false` once the decoder is gone with nothing left to ask for.
     pub fn tend_media(&self) -> bool {
         let mut media = self.media.lock().unwrap_or_else(PoisonError::into_inner);
