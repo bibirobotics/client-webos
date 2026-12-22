@@ -13,8 +13,8 @@
 //!   network's jitter out;
 //! - its slot is a grid point (one per refresh, at the target phase) near that arrival plus a hold
 //!   of 0 to one refresh, itself moved slowly so that the slots stay centred. A game at half the
-//!   panel's rate gets [`MARGIN_NS`] more, against the network's jitter. The slots keep the stream's
-//!   own cadence and give up a refresh only when that leaves them well off;
+//!   panel's rate can get more, against the network's jitter ([`MARGIN_FILE`]). The slots keep the
+//!   stream's own cadence and give up a refresh only when that leaves them well off;
 //! - a picture ahead of its slot waits for it; one behind goes out at once, which still makes the
 //!   same refresh unless it is most of a refresh late, and then it takes the next slot.
 //!
@@ -39,6 +39,12 @@ use std::time::{Duration, Instant};
 use super::black_frame;
 
 const FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_phase";
+/// The least hold in µs for pictures at least [`SPACED`] apart; no file, or 0: none. Read like
+/// [`FILE`]. The hold drifts through its whole range with the clocks, and near 0 jitter alone makes
+/// pictures late; but all of it is input lag.
+const MARGIN_FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_margin";
+/// Past this the hold could reach a 60 fps game's next picture.
+const MARGIN_MAX_US: i64 = 6_000;
 // The jail mounts `/sys/devices`, not `/sys/class/graphics`.
 const VSYNC_EVENT: &str = "/sys/devices/virtual/graphics/fb0/vsync_event";
 const POLL: Duration = Duration::from_millis(250);
@@ -68,11 +74,6 @@ const LIT_LEAD: i64 = 25;
 const LIT_INTERVAL_NS: i64 = 10_000_000;
 /// How far the hold may leave its range before the slots move by one refresh.
 const SLACK_NS: i64 = 1_000_000;
-/// The least hold for pictures at least [`SPACED`] apart, before [`SLACK_NS`]. The hold drifts through
-/// its whole range with the clocks; near 0, jitter alone makes pictures late. Filmed on a C1 while
-/// recording the feeds, one fed on time showed a refresh late 2 times in 100, one 1 to 2 ms late 8
-/// times, 2 to 3 ms late 18 times.
-const MARGIN_NS: i64 = 4_000_000;
 /// The spacing from which pictures get the margin, in hundredths of a refresh. Closer ones would wait
 /// for each other: a picture's arrival is only seen once the one before it is fed.
 const SPACED: i64 = 150;
@@ -91,6 +92,8 @@ const STREAM_IDLE_NS: i64 = 2_000_000_000;
 static ON: AtomicBool = AtomicBool::new(false);
 static TARGET_US: AtomicI64 = AtomicI64::new(DEFAULT_TARGET_US);
 static LIT_TARGET_US: AtomicI64 = AtomicI64::new(DEFAULT_LIT_TARGET_US);
+/// What the hold's range is raised by, in ns.
+static MARGIN_NS: AtomicI64 = AtomicI64::new(0);
 /// The stream's interval, which the refresh period is measured against.
 static NOMINAL_NS: AtomicI64 = AtomicI64::new(0);
 /// What the reader thread last saw. A read of `vsync_event` blocks until the next flip of the
@@ -212,7 +215,7 @@ impl VsyncLock {
         let grid = if lit {
             Grid::lit(point, period)
         } else {
-            Grid::every(point, period)
+            Grid::every(point, period, MARGIN_NS.load(Ordering::Relaxed))
         };
         let (at, now) = (Instant::now(), monotonic_ns());
         let (slot, moved) = self.slots.next(now, i64::try_from(pts_ns).ok()?, grid);
@@ -264,16 +267,19 @@ struct Grid {
     step: i64,
     /// How late a picture may be for its slot before it takes the next.
     late: i64,
+    /// What the hold's range is raised by for pictures far enough apart.
+    margin: i64,
 }
 
 impl Grid {
     /// A slot at every refresh.
-    fn every(point: i64, period: i64) -> Self {
+    fn every(point: i64, period: i64, margin: i64) -> Self {
         Self {
             point,
             period,
             step: period,
             late: period * LATE / 100,
+            margin,
         }
     }
 
@@ -284,6 +290,7 @@ impl Grid {
             period,
             step: 2 * period,
             late: period * i64::from(LIT_LATE) / 100,
+            margin: 0,
         }
     }
 }
@@ -318,9 +325,8 @@ impl Slots {
             let spacing = (pts - stamp).clamp(0, 4 * period);
             self.spacing_ns += (spacing - self.spacing_ns) / (self.seen + 1);
         }
-        // Under black-frame insertion the slots are two refreshes apart, and the hold as wide.
-        let margin = if step == period && self.spacing_ns * 100 >= period * SPACED {
-            MARGIN_NS
+        let margin = if self.spacing_ns * 100 >= period * SPACED {
+            grid.margin
         } else {
             0
         };
@@ -424,6 +430,11 @@ fn read_forever() {
             ON.store(on, Ordering::Relaxed);
             seen = Some(content);
         }
+        let least = std::fs::read_to_string(MARGIN_FILE).unwrap_or_default();
+        let margin = parse_margin(&least);
+        if MARGIN_NS.swap(margin, Ordering::Relaxed) != margin {
+            tracing::info!(margin_us = margin / 1000, "vsync lock: margin read");
+        }
         if NEW_STREAM.swap(false, Ordering::Relaxed) {
             watch = RateWatch::default();
             turn = 0;
@@ -480,6 +491,14 @@ fn measured_period(span: i64, nominal: i64) -> Option<i64> {
     }
     let period = span / ((span + nominal / 2) / nominal);
     ((period - nominal).abs() < nominal * 12 / 1000).then_some(period)
+}
+
+/// What the hold's range is raised by for a least hold in µs: the range reaches [`SLACK_NS`] lower.
+fn parse_margin(content: &str) -> i64 {
+    match content.trim().parse::<i64>() {
+        Ok(us) if us > 0 => us.min(MARGIN_MAX_US) * 1000 + SLACK_NS,
+        _ => 0,
+    }
 }
 
 /// Whether the file's content is on, and its target phases in µs: without and with black frames.
@@ -561,6 +580,15 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_margin() {
+        assert_eq!(parse_margin(""), 0);
+        assert_eq!(parse_margin("0"), 0);
+        assert_eq!(parse_margin("-3"), 0);
+        assert_eq!(parse_margin("3000\n"), 4_000_000);
+        assert_eq!(parse_margin("90000"), 7_000_000);
+    }
+
+    #[test]
     fn measures_a_panel_off_its_nominal_rate() {
         // 32 refreshes at 120.230 Hz, then 16 double ones at 119.408 Hz under a 60 Hz stream.
         assert_eq!(measured_period(32 * 8_317_392, REFRESH), Some(8_317_392));
@@ -605,7 +633,7 @@ mod tests {
             for i in 0..600_i64 {
                 let pts = i * 2 * REFRESH;
                 let now = pts + 50_000_000 + phase * 1_000_000 + jitter[i as usize % jitter.len()];
-                let (slot, _) = slots.next(now, pts, Grid::every(2_900_000, REFRESH));
+                let (slot, _) = slots.next(now, pts, Grid::every(2_900_000, REFRESH, 0));
                 assert_eq!((slot - 2_900_000).rem_euclid(REFRESH), 0);
                 // The averages have filled.
                 if i > 200 {
@@ -628,7 +656,7 @@ mod tests {
         for i in 0..1_200_i64 {
             let pts = i * 50_000_000 / 3;
             let now = pts + 50_000_000 + jitter[i as usize % jitter.len()];
-            let (slot, _) = slots.next(now, pts, Grid::every(0, period));
+            let (slot, _) = slots.next(now, pts, Grid::every(0, period, 0));
             if let Some(last) = last.filter(|_| i > 200) {
                 match (slot - last) / period {
                     1 => short += 1,
@@ -646,12 +674,17 @@ mod tests {
     /// Pictures two refreshes apart keep their margin; ones a refresh apart never wait for more.
     #[test]
     fn spaced_pictures_keep_a_margin() {
-        for (apart, least, most) in [(2, 2_900_000, 13_500_000), (1, -1_100_000, 9_500_000)] {
+        let asked = parse_margin("3000");
+        for (apart, margin, least, most) in [
+            (2, asked, 2_900_000, 13_500_000),
+            (2, 0, -1_100_000, 9_500_000),
+            (1, asked, -1_100_000, 9_500_000),
+        ] {
             let mut slots = Slots::default();
             for i in 0..40_000_i64 {
                 let pts = i * apart * REFRESH;
                 let now = pts + 50_000_000 + pts / 5_000;
-                slots.next(now, pts, Grid::every(0, REFRESH));
+                slots.next(now, pts, Grid::every(0, REFRESH, margin));
                 if i > 200 {
                     let hold = slots.hold_ns;
                     assert!((least..=most).contains(&hold), "{apart} apart, picture {i}: {hold}");
@@ -662,19 +695,15 @@ mod tests {
 
     #[test]
     fn a_picture_too_late_for_its_refresh_takes_the_next_slot() {
-        let grid = Grid::every(0, REFRESH);
+        let grid = Grid::every(0, REFRESH, 0);
         let mut slots = Slots::default();
         for i in 0..100_i64 {
             slots.next(i * 2 * REFRESH, i * 2 * REFRESH, grid);
         }
-        // Held to the next refresh: on the one it arrives at, it would have no margin.
-        let slot = 201 * REFRESH;
-        assert_eq!(slots.next(slot + 3_000_000, 200 * REFRESH, grid), (slot, false));
-        let slot = 203 * REFRESH;
-        assert_eq!(
-            slots.next(slot + 8_000_000, 202 * REFRESH, grid),
-            (slot + REFRESH, true)
-        );
+        let due = 100 * 2 * REFRESH;
+        assert_eq!(slots.next(due + 3_000_000, due, grid), (due, false));
+        let due = 101 * 2 * REFRESH;
+        assert_eq!(slots.next(due + 8_000_000, due, grid), (due + REFRESH, true));
     }
 
     /// Black-frame insertion: whatever is late, and whichever refresh the vsync stamp is of, slots
