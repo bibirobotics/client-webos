@@ -26,6 +26,8 @@ const DIR: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk
 const MAX_SECS: u64 = 120;
 const MAX_BYTES: u64 = 400 * 1024 * 1024;
 const POLL_NS: u64 = 500_000_000;
+/// Ends the name of a recording about to be deleted.
+const GONE: &str = ".gone";
 
 struct Rec {
     t_ns: u64,
@@ -96,9 +98,26 @@ fn recordings() -> Vec<std::fs::DirEntry> {
         .collect()
 }
 
+/// Renamed here, deleted on a thread of their own: this runs on the video thread, and deleting
+/// 400 MB held it for 0.3 s. Also takes what an earlier run was stopped before deleting.
 fn delete_recordings() {
     for entry in recordings() {
-        let _ = std::fs::remove_file(entry.path());
+        let path = entry.path();
+        let mut gone = path.clone().into_os_string();
+        gone.push(GONE);
+        let _ = std::fs::rename(&path, gone);
+    }
+    let spawned = std::thread::Builder::new().name("dump-clear".into()).spawn(|| {
+        for entry in std::fs::read_dir(DIR).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("dump_") && name.ends_with(GONE) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("stream dump: could not delete the recordings: {e}");
     }
 }
 
