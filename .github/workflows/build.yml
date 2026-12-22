@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/stream-dump]
     # `*` stops at `/`, so the root globs match root files only: nested build inputs (the
     # toolchain pin, the cross target's codegen flags, these workflows) are listed by directory.
     paths: &build_inputs
