@@ -27,7 +27,9 @@
 //! - The pad chord Create/Back + L3 + LB turns it on and off, and rewrites the file.
 //! - A panel that stays off its nominal rate is told to the user, lock or no lock ([`RateWatch`]):
 //!   the stream cannot fit it, and a restart of the TV has brought it back.
-//! - Black-frame insertion needs the grid, so the lock runs with it whatever the file says.
+//! - Black-frame insertion needs the grid, so the lock runs with it whatever the file says. Pictures
+//!   then keep to every other refresh ([`Grid::lit`]): one moved by a single refresh would put two
+//!   lit or two black ones side by side, which shows as a flicker.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, Once, PoisonError};
@@ -46,6 +48,17 @@ const SMOOTHING: i64 = 64;
 /// How far off its ideal time a slot may be, in hundredths of a refresh, before the cadence gives
 /// way. The nearest grid point would be 50: near the midpoint, jitter alone would then flip it.
 const CADENCE_SLACK: i64 = 75;
+/// How late a picture may be for its slot and still go out at once, in hundredths of a refresh.
+const LATE: i64 = 85;
+/// The same under black-frame insertion, where a picture that misses its refresh lands on the black
+/// one's: NDL takes the next refresh's picture 53 to 71 hundredths after the slot, and the copy that
+/// stands in for a late picture goes out at this point ([`super::black_frame`]).
+pub(super) const LIT_LATE: u32 = 45;
+/// How long before its slot a picture moved to the next lit refresh is fed: past the black one's
+/// pickup, and ahead of the picture that owns the slot, which then takes over from it.
+const LIT_LEAD: i64 = 25;
+/// Stream intervals below this leave a refresh for black between a 60 fps game's pictures.
+const LIT_INTERVAL_NS: i64 = 10_000_000;
 /// How far the hold may leave its range before the slots move by one refresh.
 const SLACK_NS: i64 = 1_000_000;
 /// A transit time this far off the smoothed one is a new situation, not jitter.
@@ -105,10 +118,25 @@ fn wanted() -> bool {
     ON.load(Ordering::Relaxed) || black_frame::armed()
 }
 
+/// Whether pictures and black alternate: insertion is on, and the stream is fast enough for it.
+pub(super) fn alternating() -> bool {
+    black_frame::armed() && (1..LIT_INTERVAL_NS).contains(&NOMINAL_NS.load(Ordering::Relaxed))
+}
+
+/// When to feed a picture, and the slot it is for. They differ for a picture fed ahead of a slot it
+/// was moved to.
+#[derive(Clone, Copy)]
+pub(super) struct Release {
+    pub(super) feed: Instant,
+    pub(super) slot: Instant,
+}
+
 pub(super) struct VsyncLock {
     slots: Slots,
     /// Whether the last picture had a slot, for the log.
     running: bool,
+    /// Whether the slots are every other refresh.
+    lit: bool,
 }
 
 impl VsyncLock {
@@ -116,6 +144,7 @@ impl VsyncLock {
         let lock = Self {
             slots: Slots::default(),
             running: false,
+            lit: false,
         };
         lock.set_refresh(refresh);
         NEW_STREAM.store(true, Ordering::Relaxed);
@@ -140,37 +169,101 @@ impl VsyncLock {
 
     /// When to feed the picture stamped `pts_ns` that just arrived, when on. In the past for a
     /// picture that is late for its slot but still makes the refresh.
-    pub(super) fn schedule(&mut self, pts_ns: u64) -> Option<Instant> {
+    pub(super) fn schedule(&mut self, pts_ns: u64) -> Option<Release> {
         PICTURE_NS.store(monotonic_ns(), Ordering::Relaxed);
         let anchor = ANCHOR_NS.load(Ordering::Relaxed);
         let running = wanted() && anchor > 0;
-        if running != self.running {
+        let lit = alternating();
+        if running != self.running || lit != self.lit {
             self.running = running;
+            self.lit = lit;
             self.slots = Slots::default();
             tracing::info!(
                 target_us = TARGET_US.load(Ordering::Relaxed),
-                "vsync lock: running={running}"
+                "vsync lock: running={running} every_other={lit}"
             );
         }
         if !running {
             return None;
         }
         let period = PERIOD_NS.load(Ordering::Relaxed).max(1);
-        let grid = anchor + TARGET_US.load(Ordering::Relaxed) * 1000;
-        let (at, now) = (Instant::now(), monotonic_ns());
-        let slot = self.slots.next(now, i64::try_from(pts_ns).ok()?, grid, period);
-        let ahead = Duration::from_nanos((slot - now).unsigned_abs());
-        if slot >= now {
-            Some(at + ahead)
+        let point = anchor + TARGET_US.load(Ordering::Relaxed) * 1000;
+        let grid = if lit {
+            Grid::lit(point, period)
         } else {
-            at.checked_sub(ahead)
+            Grid::every(point, period)
+        };
+        let (at, now) = (Instant::now(), monotonic_ns());
+        let (slot, moved) = self.slots.next(now, i64::try_from(pts_ns).ok()?, grid);
+        let lead = if lit && moved { period * LIT_LEAD / 100 } else { 0 };
+        Some(Release {
+            feed: shifted(at, slot - lead - now)?,
+            slot: shifted(at, slot - now)?,
+        })
+    }
+
+    /// The grid point nearest `at`, or `at` itself while the grid is unknown.
+    pub(super) fn nearest(&self, at: Instant) -> Instant {
+        let anchor = ANCHOR_NS.load(Ordering::Relaxed);
+        if anchor <= 0 {
+            return at;
         }
+        let period = PERIOD_NS.load(Ordering::Relaxed).max(1);
+        let (from, now) = (Instant::now(), monotonic_ns());
+        let ahead = i64::try_from(at.saturating_duration_since(from).as_nanos()).unwrap_or(0);
+        let behind = i64::try_from(from.saturating_duration_since(at).as_nanos()).unwrap_or(0);
+        let point = anchor + TARGET_US.load(Ordering::Relaxed) * 1000;
+        shifted(at, wrap(point - (now + ahead - behind), period)).unwrap_or(at)
     }
 
     /// The hold a picture on time gets, in µs, when on.
     pub(super) fn hold_us(&self) -> Option<u32> {
         self.running
             .then(|| u32::try_from(self.slots.hold_ns.max(0) / 1000).unwrap_or(0))
+    }
+}
+
+/// `at` moved by `by_ns`, either way.
+fn shifted(at: Instant, by_ns: i64) -> Option<Instant> {
+    let by = Duration::from_nanos(by_ns.unsigned_abs());
+    if by_ns >= 0 {
+        at.checked_add(by)
+    } else {
+        at.checked_sub(by)
+    }
+}
+
+/// Where slots may be, in ns.
+#[derive(Clone, Copy)]
+struct Grid {
+    /// Any point of the refresh grid.
+    point: i64,
+    period: i64,
+    /// From one possible slot to the next: a refresh, or two.
+    step: i64,
+    /// How late a picture may be for its slot before it takes the next.
+    late: i64,
+}
+
+impl Grid {
+    /// A slot at every refresh.
+    fn every(point: i64, period: i64) -> Self {
+        Self {
+            point,
+            period,
+            step: period,
+            late: period * LATE / 100,
+        }
+    }
+
+    /// A slot at every other refresh, the ones between left to black.
+    fn lit(point: i64, period: i64) -> Self {
+        Self {
+            point,
+            period,
+            step: 2 * period,
+            late: period * i64::from(LIT_LATE) / 100,
+        }
     }
 }
 
@@ -188,13 +281,20 @@ struct Slots {
 }
 
 impl Slots {
-    /// The slot of the picture stamped `pts` that arrived at `now`. `grid` is any grid point.
-    fn next(&mut self, now: i64, pts: i64, grid: i64, period: i64) -> i64 {
+    /// The slot of the picture stamped `pts` that arrived at `now`, and whether it is a later one
+    /// than its own, which it was too late for.
+    fn next(&mut self, now: i64, pts: i64, grid: Grid) -> (i64, bool) {
+        let Grid { period, step, .. } = grid;
+        // The vsync stamps say nothing of which refreshes are the lit ones: the last slot does.
+        let point = match self.last {
+            Some((slot, _)) => slot + wrap(grid.point - slot, period),
+            None => grid.point,
+        };
         let off = (now - pts) - self.transit_ns;
         if self.seen == 0 || off.abs() > RESTART_NS {
             self.seen = 0;
             self.transit_ns = now - pts;
-            self.hold_ns = (grid - now).rem_euclid(period);
+            self.hold_ns = (point - now).rem_euclid(step);
             self.last = None;
         } else {
             self.transit_ns += off.clamp(-period, period) / (self.seen + 1);
@@ -204,35 +304,35 @@ impl Slots {
         let expected = pts + self.transit_ns;
         let ideal = expected + self.hold_ns;
         let mut slot = match self.last {
-            Some((slot, stamp)) => slot + (pts - stamp + period / 2).div_euclid(period) * period,
+            Some((slot, stamp)) => slot + (pts - stamp + step / 2).div_euclid(step) * step,
             None => ideal,
         };
         // Onto the grid, which moves a little with each vsync stamp.
-        slot += wrap(grid - slot, period);
-        if (ideal - slot).abs() > period * CADENCE_SLACK / 100 {
-            slot = ideal + wrap(grid - ideal, period);
+        slot += wrap(point - slot, step);
+        if (ideal - slot).abs() > step * CADENCE_SLACK / 100 {
+            slot = ideal + wrap(point - ideal, step);
         }
         self.hold_ns += (slot - expected - self.hold_ns) / SMOOTHING;
-        // The clocks drift apart: every few minutes the slots owe or gain one refresh.
+        // The clocks drift apart: every few minutes the slots owe or gain one step.
         let shift = if self.hold_ns < -SLACK_NS {
-            period
-        } else if self.hold_ns > period + SLACK_NS {
-            -period
+            step
+        } else if self.hold_ns > step + SLACK_NS {
+            -step
         } else {
             0
         };
         if shift != 0 {
             self.hold_ns += shift;
             slot += shift;
-            tracing::info!(hold_us = self.hold_ns / 1000, "vsync lock: slots moved by one refresh");
+            tracing::info!(hold_us = self.hold_ns / 1000, "vsync lock: slots moved by one step");
         }
         self.last = Some((slot, pts));
-        // Too late for its refresh: the next grid point still ahead, or just gone.
-        let late = now - slot;
-        if late > period * 85 / 100 {
-            slot += (late + period * 15 / 100) / period * period;
+        // Too late for its refresh: the next slot still ahead, or just gone.
+        let late = now - slot - grid.late;
+        if late > 0 {
+            slot += (late / step + 1) * step;
         }
-        slot
+        (slot, late > 0)
     }
 }
 
@@ -434,7 +534,7 @@ mod tests {
             for i in 0..600_i64 {
                 let pts = i * 2 * REFRESH;
                 let now = pts + 50_000_000 + phase * 1_000_000 + jitter[i as usize % jitter.len()];
-                let slot = slots.next(now, pts, 2_900_000, REFRESH);
+                let (slot, _) = slots.next(now, pts, Grid::every(2_900_000, REFRESH));
                 assert_eq!((slot - 2_900_000).rem_euclid(REFRESH), 0);
                 // The averages have filled.
                 if i > 200 {
@@ -457,7 +557,7 @@ mod tests {
         for i in 0..1_200_i64 {
             let pts = i * 50_000_000 / 3;
             let now = pts + 50_000_000 + jitter[i as usize % jitter.len()];
-            let slot = slots.next(now, pts, 0, period);
+            let (slot, _) = slots.next(now, pts, Grid::every(0, period));
             if let Some(last) = last.filter(|_| i > 200) {
                 match (slot - last) / period {
                     1 => short += 1,
@@ -473,13 +573,36 @@ mod tests {
 
     #[test]
     fn a_picture_too_late_for_its_refresh_takes_the_next_slot() {
+        let grid = Grid::every(0, REFRESH);
         let mut slots = Slots::default();
         for i in 0..100_i64 {
-            slots.next(i * 2 * REFRESH, i * 2 * REFRESH, 0, REFRESH);
+            slots.next(i * 2 * REFRESH, i * 2 * REFRESH, grid);
         }
         let due = 100 * 2 * REFRESH;
-        assert_eq!(slots.next(due + 3_000_000, due, 0, REFRESH), due);
+        assert_eq!(slots.next(due + 3_000_000, due, grid), (due, false));
         let due = 101 * 2 * REFRESH;
-        assert_eq!(slots.next(due + 8_000_000, due, 0, REFRESH), due + REFRESH);
+        assert_eq!(slots.next(due + 8_000_000, due, grid), (due + REFRESH, true));
+    }
+
+    /// Black-frame insertion: whatever is late, and whichever refresh the vsync stamp is of, slots
+    /// stay an even number of refreshes apart.
+    #[test]
+    fn lit_slots_never_change_sides() {
+        let period = 8_333_000;
+        let mut slots = Slots::default();
+        let mut first = None;
+        let mut moved = 0;
+        for i in 0..6_000_i64 {
+            let pts = i * 50_000_000 / 3;
+            let late = if i % 60 == 30 { i % 25 * 1_000_000 } else { 0 };
+            let now = pts + 50_000_000 + i % 7 * 500_000 + late;
+            // A stamp of either parity.
+            let grid = Grid::lit((i / 15) * 31 * period, period);
+            let (slot, late) = slots.next(now, pts, grid);
+            moved += i32::from(late);
+            let first = *first.get_or_insert(slot);
+            assert_eq!((slot - first).rem_euclid(2 * period), 0, "picture {i}");
+        }
+        assert!(moved > 0);
     }
 }

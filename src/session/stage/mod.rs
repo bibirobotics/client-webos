@@ -34,7 +34,7 @@ use parts::{AuParts, PartStep};
 use poc_bridge::PocBridge;
 use recovery::{HoldGate, Recovery};
 use timing::FeedTiming;
-use vsync_lock::VsyncLock;
+use vsync_lock::{alternating, VsyncLock, LIT_LATE};
 
 /// One delivery off the transport, as the pump sees it — the stage decides what it means.
 pub struct WireFrame<'a> {
@@ -369,18 +369,22 @@ impl VideoStage {
     /// Holds the picture stamped `pts_ns` until its slot on the refresh grid, when the lock runs. A
     /// filler due a refresh before that slot is fed on the way: the picture came early for it.
     fn wait_for_slot(&mut self, pts_ns: u64) {
-        self.slot = self.vsync.schedule(pts_ns);
+        let release = self.vsync.schedule(pts_ns);
+        self.slot = release.map(|release| release.slot);
         // 0 is "off" to the overlay.
         let hold_us = self.vsync.hold_us().map_or(0, |us| us.max(1));
         self.stats.vsync_hold_us.store(hold_us, Ordering::Relaxed);
-        let Some(slot) = self.slot else {
+        let Some(release) = release else {
             return;
         };
-        while let Some(due) = self.filler_due().filter(|&due| due + self.stream_interval / 2 <= slot) {
+        while let Some(due) = self
+            .filler_due()
+            .filter(|&due| due + self.stream_interval / 2 <= release.feed)
+        {
             sleep_until(due);
             self.feed_filler();
         }
-        sleep_until(slot);
+        sleep_until(release.feed);
     }
 
     /// When a filler picture is due (bench black-frame insertion), for the pump's wait.
@@ -409,11 +413,13 @@ impl VideoStage {
                 if self.blacks == 1 {
                     tracing::info!(bytes = picture.len(), "black frames: the first one fed");
                 }
-                // A copy goes out late in its refresh: it is there for a still scene, and a host
-                // picture that is a little late must find the slot free.
+                // A copy goes out as late as its refresh allows: it is there for a still scene or a
+                // late picture, and one that is only a little late must find the slot free. Past
+                // that point NDL shows black a second time, a flicker.
+                let after_slot = self.stream_interval * LIT_LATE / 100;
                 let (next, after) = match filler {
-                    Filler::Black => (Filler::Copy, self.stream_interval * 17 / 10),
-                    Filler::Copy => (Filler::Black, self.stream_interval * 3 / 10),
+                    Filler::Black => (Filler::Copy, self.stream_interval + after_slot),
+                    Filler::Copy => (Filler::Black, self.stream_interval - after_slot),
                 };
                 // Behind (the thread was held up), whole cycles are skipped: no burst, and the
                 // fillers stay on the refresh grid.
@@ -421,6 +427,10 @@ impl VideoStage {
                 let now = Instant::now();
                 while at < now {
                     at += self.stream_interval * 2;
+                }
+                // The panel drifts from the stream's interval: a still scene stays on its grid.
+                if matches!(next, Filler::Black) {
+                    at = self.vsync.nearest(at);
                 }
                 self.filler = Some((at, next));
             }
@@ -487,7 +497,7 @@ impl VideoStage {
                 }
                 if let Some(black) = &mut self.black {
                     black.note_fed(au);
-                    if black_frame::armed() {
+                    if alternating() {
                         let now = Instant::now();
                         // Counted from the slot, so the black picture is on the refresh grid too.
                         let from = self.slot.unwrap_or(now);
