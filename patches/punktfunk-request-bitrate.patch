@@ -1,0 +1,20 @@
+diff --git a/crates/core/punktfunk-core/src/client/mod.rs b/crates/core/punktfunk-core/src/client/mod.rs
+index 177cc33..b008785 100644
+--- a/crates/core/punktfunk-core/src/client/mod.rs
++++ b/crates/core/punktfunk-core/src/client/mod.rs
+@@ -1537,6 +1537,15 @@ impl NativeClient {
+         self.shared.live_bitrate_kbps.load(Ordering::Relaxed)
+     }
+ 
++    /// Ask the host to move the live encoder to `kbps`; its answer shows in
++    /// [`current_bitrate_kbps`](Self::current_bitrate_kbps). Only for a session with a set
++    /// bitrate: under Automatic the pump's controller owns the rate.
++    pub fn request_bitrate(&self, kbps: u32) -> Result<()> {
++        self.ctrl_tx
++            .try_send(CtrlRequest::SetBitrate(kbps))
++            .map_err(|_| PunktfunkError::Closed)
++    }
++
+     /// Burst filler at `target_kbps` for `duration_ms` beside the video. Non-blocking; poll
+     /// [`NativeClient::probe_result`] until `done`. Resets any prior measurement. Host clamps
+     /// ≤ 10 Gbps, ≤ 5 s.

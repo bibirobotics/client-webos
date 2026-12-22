@@ -16,6 +16,7 @@ use crate::platform::webos::device::{self, NdlGeneration};
 use crate::platform::webos::ndl;
 use crate::services::join::{join_with_timeout, SHUTDOWN_JOIN_TIMEOUT};
 use crate::session::audio::AudioStage;
+use crate::session::boost::Boost;
 use crate::session::stage::{alternates_at, opens_on_idr, SinkResult, VideoStage, WireFrame};
 use crate::session::timeline::{CadenceTrace, Deltas};
 use crate::session::StreamStats;
@@ -143,6 +144,7 @@ struct VideoPump {
     /// The pipeline's frame between loads — see `MediaPipeline`'s `reformat` field.
     reformat: Arc<Mutex<Option<punktfunk_core::session::Frame>>>,
     threshold: Threshold,
+    boost: Boost,
     /// The rate the stage paces for — compared against `client.mode()` on every frame.
     stream_hz: u32,
     /// Newest AU index taken; see [`is_late`].
@@ -187,6 +189,7 @@ impl VideoPump {
             audio_rides_plane,
             reformat,
             threshold,
+            boost: Boost::default(),
             newest: None,
             last_dropped_seen,
             drop_credit: 0,
@@ -274,6 +277,17 @@ impl VideoPump {
         if hz != self.stream_hz {
             self.stream_hz = hz;
             self.stage.set_stream_hz(hz, self.audio_rides_plane);
+        }
+        // Automatic is the core controller's: it wants decode reports, a set bitrate does not.
+        if frame.part.is_none_or(|part| part.first) && !self.client.wants_decode_latency() {
+            let set = self.client.resolved_bitrate_kbps;
+            let live = self.client.current_bitrate_kbps();
+            if let Some(kbps) = self.boost.on_picture(frame.pts_ns, hz, set, live) {
+                tracing::info!("bitrate: asking for {kbps} kbps (set {set}, live {live})");
+                if let Err(e) = self.client.request_bitrate(kbps) {
+                    tracing::warn!("request_bitrate: {e:#}");
+                }
+            }
         }
         // Everything wire-shaped, and nothing else: whether this delivery is decodable at all,
         // and how one AU's pieces fit together, is the stage's bookkeeping.
