@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pf_client_core::display_targets::{Pick, Targets};
+use pf_client_core::library::GameOverrides;
 use pf_console_ui::{
     ConsoleCmd, ConsoleHandles, HostAction, HostRow, LibraryGame, LibraryPhase, PairPhase, PairStatus, ProfilesAnswer,
     RequestKey, SpeedPhase, Stale, WakeStatus,
@@ -120,6 +121,8 @@ pub(crate) struct Service {
     rows_dirty: bool,
     /// The library fetch in flight and the `FetchLibrary` it answers.
     games: Option<(RequestKey, Receiver<GamesLoaded>)>,
+    /// What the host of the list on show, by its pin, set for its games: title id → settings.
+    overrides: (Option<[u8; 32]>, HashMap<String, GameOverrides>),
     /// Covers as they arrive, encoded — see [`spawn_art`].
     art: Option<ArtReceiver>,
     /// Every ceremony still running: a second one must not orphan the first one's answer.
@@ -155,6 +158,7 @@ impl Service {
             rows_revision: None,
             rows_dirty: true,
             games: None,
+            overrides: Default::default(),
             art: None,
             pair: Vec::new(),
             wake_cancel: None,
@@ -675,6 +679,14 @@ impl Service {
         self.games = Some((req, rx));
     }
 
+    /// The stream settings the host pinned to `fp_hex` set for the title `launch`, if any.
+    pub(crate) fn game_overrides(&self, fp_hex: &str, launch: Option<&str>) -> Option<GameOverrides> {
+        let (pin, set) = &self.overrides;
+        (pin.is_some() && *pin == shared::parse_fp(fp_hex))
+            .then(|| set.get(launch?).cloned())
+            .flatten()
+    }
+
     fn drain_games(&mut self) {
         let Some((_, rx)) = &self.games else { return };
         let Ok(loaded) = rx.try_recv() else { return };
@@ -702,6 +714,8 @@ impl Service {
             }
         };
         self.note_reachable(loaded.fingerprint, &loaded.host, loaded.port, true);
+        let set = games.iter().filter_map(|g| Some((g.id.clone(), g.overrides.clone()?)));
+        self.overrides = (loaded.fingerprint, set.filter(|(_, o)| !o.is_empty()).collect());
         self.handles.library.set_games(&req, to_model(&games));
         self.handles.library.set_stale(Stale::No);
         self.art = Some(spawn_art(
@@ -1494,8 +1508,7 @@ fn to_model(games: &[GameEntry]) -> Vec<LibraryGame> {
             icon: g.icon.clone().unwrap_or_default(),
             platform: None,
             stats: None,
-            // Host game overrides reach this client with a later library fetch, not today.
-            overrides: None,
+            overrides: g.overrides.clone(),
             // Catalog detail the desktop's `GameEntry` carries and this client's does not, so
             // it is reported absent rather than guessed — the same rule as `launcher` above.
             developer: None,

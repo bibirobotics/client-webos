@@ -3,6 +3,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use pf_client_core::library::GameOverrides;
 use punktfunk_core::config::{CompositorPref, Mode};
 
 use crate::core::model::ConnectTarget;
@@ -115,16 +116,20 @@ const REFRESH_120_GAME_60: u32 = 12_060;
 /// The rate a stream starts at when it is not the one it plays at. The host announces a stream once,
 /// at the rate it was dialled with, and its RTSS plugin caps games there: dialled at 60 and moved to
 /// 120 (`stream::live`), the stream runs at 120 with the game held at 60.
-fn start_hz(settings: &store::Settings) -> Option<u32> {
-    (settings.refresh_hz == REFRESH_120_GAME_60).then_some(60)
+///
+/// A game the host sets to 60 is held at 60 all the same; at any other rate the host's wins.
+fn start_hz(settings: &store::Settings, overrides: Option<&GameOverrides>) -> Option<u32> {
+    let held = overrides.and_then(|o| o.hz).is_none_or(|hz| hz == 60);
+    (settings.refresh_hz == REFRESH_120_GAME_60 && held).then_some(60)
 }
 
 /// The mode to stream in: the document's explicit pick, or the panel where it says "Native"
 /// (`0`) or "Match window" — the two the desktop clients resolve to the monitor, and which the
-/// host refuses as a 0×0 request if passed through.
-fn stream_mode(settings: &store::Settings, native: Mode) -> Mode {
+/// host refuses as a 0×0 request if passed through. What the host set for the game comes on top, by
+/// the rule every client keeps.
+fn stream_mode(settings: &store::Settings, native: Mode, overrides: Option<&GameOverrides>) -> Mode {
     let explicit = !settings.match_window && settings.width != 0 && settings.height != 0;
-    Mode {
+    let mode = Mode {
         width: if explicit { settings.width } else { native.width },
         height: if explicit { settings.height } else { native.height },
         refresh_hz: match settings.refresh_hz {
@@ -133,7 +138,15 @@ fn stream_mode(settings: &store::Settings, native: Mode) -> Mode {
             hz => hz,
         },
         refresh_mhz: 0,
+    };
+    let Some(o) = overrides else { return mode };
+    let mut o = o.clone();
+    // Already met: the stream runs at 120, the game at the 60 the host asks for.
+    if start_hz(settings, Some(&o)).is_some() {
+        o.hz = None;
     }
+    let codec_max = punktfunk_core::render_scale::max_dimension(&settings.codec);
+    punktfunk_core::game_overrides::fit(mode, native, &o, codec_max)
 }
 
 /// Start the connect on its own thread. The caller joins it once `PendingConnect::is_finished`
@@ -144,26 +157,28 @@ fn spawn_connect(
     target: ConnectTarget,
     settings: store::Settings,
 ) -> Result<PendingConnect> {
-    let (host, port, fp, launch, profile) = (
+    let (host, port, fp, launch, profile, overrides) = (
         target.host,
         target.port,
         target.fingerprint,
         target.launch,
         target.profile,
+        target.overrides,
     );
     let attempt = std::sync::Arc::new(session::ConnectAttempt::default());
     let worker_attempt = attempt.clone();
     std::thread::Builder::new()
         .name("punktfunk-webos-connect".into())
         .spawn(move || {
-            let mode = stream_mode(&settings, crate::platform::webos::device::native_mode());
+            let native = crate::platform::webos::device::native_mode();
+            let mode = stream_mode(&settings, native, overrides.as_ref());
             tracing::info!("requesting {}x{}@{}", mode.width, mode.height, mode.refresh_hz);
             session::connect(
                 &session::ConnectParams {
                     host,
                     port,
                     mode,
-                    start_hz: start_hz(&settings),
+                    start_hz: start_hz(&settings, overrides.as_ref()),
                     bitrate_kbps: settings.bitrate_kbps,
                     hdr_enabled: settings.hdr_enabled,
                     ten_bit_sdr: settings.ten_bit_sdr,
@@ -423,15 +438,15 @@ mod tests {
             refresh_mhz: 0,
         };
         let mut s = store::Settings::default();
-        assert_eq!(stream_mode(&s, panel), panel, "the document's default is Native");
+        assert_eq!(stream_mode(&s, panel, None), panel, "the document's default is Native");
         s.match_window = true;
         s.width = 1280;
-        assert_eq!(stream_mode(&s, panel), panel);
+        assert_eq!(stream_mode(&s, panel, None), panel);
         s.match_window = false;
         s.height = 720;
         s.refresh_hz = 120;
         assert_eq!(
-            stream_mode(&s, panel),
+            stream_mode(&s, panel, None),
             Mode {
                 width: 1280,
                 height: 720,
@@ -439,9 +454,41 @@ mod tests {
                 refresh_mhz: 0,
             }
         );
-        assert_eq!(start_hz(&s), None);
+        assert_eq!(start_hz(&s, None), None);
         s.refresh_hz = REFRESH_120_GAME_60;
-        assert_eq!(stream_mode(&s, panel).refresh_hz, 120);
-        assert_eq!(start_hz(&s), Some(60));
+        assert_eq!(stream_mode(&s, panel, None).refresh_hz, 120);
+        assert_eq!(start_hz(&s, None), Some(60));
+    }
+
+    /// The host's size and rate win over the TV's, up to the panel.
+    #[test]
+    fn what_the_host_sets_for_a_game_wins() {
+        let panel = Mode {
+            width: 3840,
+            height: 2160,
+            refresh_hz: 120,
+            refresh_mhz: 0,
+        };
+        let set = |lines, hz| GameOverrides {
+            lines,
+            hz,
+            ..GameOverrides::default()
+        };
+        let asked = |s: &store::Settings, o: &GameOverrides| {
+            let m = stream_mode(s, panel, Some(o));
+            (m.width, m.height, m.refresh_hz, start_hz(s, Some(o)))
+        };
+        let mut s = store::Settings {
+            refresh_hz: 120,
+            ..store::Settings::default()
+        };
+        assert_eq!(asked(&s, &set(None, Some(60))), (3840, 2160, 60, None));
+        assert_eq!(asked(&s, &set(Some(1080), None)), (1920, 1080, 120, None));
+        assert_eq!(asked(&s, &set(None, Some(240))), (3840, 2160, 120, None), "the panel's");
+        // On "120 Hz / 60 fps", a game set to 60 is held there on a 120 Hz stream.
+        s.refresh_hz = REFRESH_120_GAME_60;
+        assert_eq!(asked(&s, &set(None, Some(60))), (3840, 2160, 120, Some(60)));
+        assert_eq!(asked(&s, &set(None, Some(120))), (3840, 2160, 120, None));
+        assert_eq!(asked(&s, &set(None, Some(30))), (3840, 2160, 30, None));
     }
 }

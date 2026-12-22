@@ -1,6 +1,7 @@
 //! Plain domain data. No I/O — persistence lives in `crate::services`.
 use serde::{Deserialize, Serialize};
 
+use pf_client_core::library::GameOverrides;
 use pf_client_core::presets::StreamPreset;
 
 use crate::core::caps::VideoCaps;
@@ -17,6 +18,9 @@ pub struct ConnectTarget {
     pub launch: Option<String>,
     /// The host profile to play as; `None` lets the host choose.
     pub profile: Option<String>,
+    /// What the host set for the launched game. Its HDR and pad are already in the settings the dial
+    /// gets; its size and rate wait for the panel.
+    pub overrides: Option<GameOverrides>,
 }
 
 /// One saved host: the record every punktfunk client stores (`trust::KnownHost`, flattened
@@ -584,6 +588,9 @@ pub struct GameEntry {
     /// Packaged brand mark token, such as `steam`, for art-less launcher cards.
     #[serde(default)]
     pub icon: Option<String>,
+    /// The stream settings the host set for this game, for every device that plays it.
+    #[serde(default)]
+    pub overrides: Option<GameOverrides>,
 }
 
 #[cfg(test)]

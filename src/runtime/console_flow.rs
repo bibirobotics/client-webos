@@ -166,6 +166,7 @@ pub(super) fn run(
                     launch: None,
                     preset: None,
                     profile: None,
+                    overrides: None,
                 };
                 match start_launch(&store, identity, game_controller, want) {
                     Ok(started) => {
@@ -373,6 +374,7 @@ pub(super) fn run(
                     // Request access is `ConsoleCmd::RequestAccess`: the shell never sets this.
                     request_access: _,
                 } => {
+                    let overrides = service.game_overrides(&fp_hex, launch.as_deref());
                     let want = Launch {
                         addr,
                         port,
@@ -380,6 +382,7 @@ pub(super) fn run(
                         launch,
                         preset,
                         profile,
+                        overrides,
                     };
                     let where_ = format!("{title} on {}:{}", want.addr, want.port);
                     match start_launch(&store, identity, game_controller, want) {
@@ -574,7 +577,7 @@ pub(super) fn bring_up<'a>(
 }
 
 /// What the shell committed to launch: the host, a title or the desktop, a one-off settings
-/// preset and the host profile to play as.
+/// preset, the host profile to play as and what the host set for the title.
 struct Launch {
     addr: String,
     port: u16,
@@ -582,6 +585,7 @@ struct Launch {
     launch: Option<String>,
     preset: Option<String>,
     profile: Option<String>,
+    overrides: Option<pf_client_core::library::GameOverrides>,
 }
 
 /// A joined connect waiting for its first frame before the shell hands over.
@@ -624,6 +628,7 @@ fn start_launch(
         launch,
         preset,
         profile,
+        overrides,
     } = want;
     let state = store.snapshot();
     let known =
@@ -633,6 +638,12 @@ fn start_launch(
         .or_else(|| shared::parse_fp(&fp_hex))
         .context("that host isn't paired with this TV yet")?;
     let mut settings = shared::launch_settings(&state, &fp_hex, &addr, port, launch.as_deref(), preset.as_deref());
+    // The host's values win over this TV's, up to what the TV can do.
+    if let Some(o) = &overrides {
+        tracing::info!("the host sets this game's stream: {o:?}");
+        settings.apply_game_overrides(o);
+        settings.clamp_to_caps();
+    }
     let gamepad_auto = settings.gamepad_type() == store::GamepadType::Auto;
     settings = resolve_gamepad_type(settings, game_controller);
     let target = ConnectTarget {
@@ -641,6 +652,7 @@ fn start_launch(
         fingerprint,
         launch,
         profile,
+        overrides,
     };
     let handle = spawn_connect(identity.clone(), target.clone(), settings.clone())?;
     // The menu reopens on this host's shelf, and its exit action is the one a quit runs.
