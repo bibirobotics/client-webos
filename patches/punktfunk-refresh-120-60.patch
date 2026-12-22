@@ -1,0 +1,21 @@
+--- a/crates/client/pf-console-ui/src/screens/settings/rows.rs	2026-12-22 21:34:39.249402900 +0100
++++ b/crates/client/pf-console-ui/src/screens/settings/rows.rs	2026-12-22 21:34:39.335952700 +0100
+@@ -768,7 +768,9 @@
+ /// `step_option` answers a missing index with 0 — one nudge on the row would silently snap the
+ /// setting to Automatic. Keep in step with clients/linux/src/settings/tables.rs and
+ /// clients/windows/src/app/settings/display.rs.
+-pub(super) const REFRESH: [u32; 8] = [0, 30, 60, 90, 120, 144, 165, 240];
++pub(super) const REFRESH: [u32; 9] = [0, 30, 60, 90, 120, REFRESH_120_GAME_60, 144, 165, 240];
++/// A 120 Hz stream for a game held at 60: the webOS client dials at 60, then moves to 120.
++const REFRESH_120_GAME_60: u32 = 12_060;
+ /// Render-scale multipliers; `1.0` = Native.
+ use punktfunk_core::render_scale::PRESETS as RENDER_SCALES;
+ use punktfunk_core::video_fit::VideoFit;
+@@ -1499,6 +1501,7 @@
+             match (s.refresh_hz, ctx.device.native_mode) {
+                 (0, Some(native)) => pf_client_core::settings::native_refresh_label(native),
+                 (0, None) => m::player_refresh_hz_native().into(),
++                (REFRESH_120_GAME_60, _) => "120 Hz / 60 fps".into(),
+                 (hz, _) => common::common_hz(hz),
+             },
+         ),

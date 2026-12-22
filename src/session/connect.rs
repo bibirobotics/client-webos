@@ -57,6 +57,8 @@ pub struct Connected {
     /// Where this session's audio actually ended up — the preference, resolved against what the
     /// load produced.
     pub audio_route: crate::services::store::AudioRoutePref,
+    /// The rate to move the stream to, when it was dialled at another ([`ConnectParams::start_hz`]).
+    pub then_hz: Option<u32>,
 }
 
 /// The session's decode pipeline and what its next load needs.
@@ -159,6 +161,9 @@ pub struct ConnectParams {
     pub port: u16,
     /// Requested capture mode; the host clamps it and echoes the result in `client.mode()`.
     pub mode: Mode,
+    /// Dial at this rate instead; the stream moves to `mode`'s once it shows a picture.
+    pub start_hz: Option<u32>,
+    /// What the stream may cost at `mode`'s rate.
     pub bitrate_kbps: u32,
     pub hdr_enabled: bool,
     /// Main10 at BT.709 without HDR. Subsumed by `hdr_enabled`.
@@ -287,6 +292,10 @@ fn stream_bitrate_kbps(set: u32, hz: u32) -> u32 {
 
 /// Runs the handshake. Everything wire-facing has already been clamped by [`Negotiated::clamp`].
 fn dial(params: &ConnectParams, negotiated: &Negotiated) -> Result<NativeClient> {
+    let mode = Mode {
+        refresh_hz: params.start_hz.unwrap_or(params.mode.refresh_hz),
+        ..params.mode
+    };
     NativeClient::connect(punktfunk_core::client::ConnectParams {
         compositor: params.compositor,
         // Session-default pad kind; this client drives one pad (index 0), so it equals a
@@ -324,7 +333,7 @@ fn dial(params: &ConnectParams, negotiated: &Negotiated) -> Result<NativeClient>
         studio_range: true,
         studio_range_hdr: true,
         // Uncancelable: the connect has its own thread and the caller joins it.
-        ..punktfunk_core::client::ConnectParams::new(&params.host, params.port, params.mode, params.timeout)
+        ..punktfunk_core::client::ConnectParams::new(&params.host, params.port, mode, params.timeout)
     })
     .context("connect")
 }
@@ -407,6 +416,7 @@ pub fn connect(params: &ConnectParams, attempt: &ConnectAttempt) -> Result<Conne
             excluded: 0,
         }),
         audio_route: route,
+        then_hz: params.start_hz.map(|_| params.mode.refresh_hz),
     })
 }
 

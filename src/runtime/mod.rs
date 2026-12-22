@@ -108,7 +108,18 @@ fn resolve_gamepad_type(mut settings: store::Settings, game_controller: &sdl3::G
     settings
 }
 
-/// The mode to dial with: the document's explicit pick, or the panel where it says "Native"
+/// The Refresh row's "120 Hz / 60 fps": a 120 Hz stream for a game held at 60. The value is the row's
+/// own (`patches/punktfunk-refresh-120-60.patch`), never a rate to ask a host for.
+const REFRESH_120_GAME_60: u32 = 12_060;
+
+/// The rate a stream starts at when it is not the one it plays at. The host announces a stream once,
+/// at the rate it was dialled with, and its RTSS plugin caps games there: dialled at 60 and moved to
+/// 120 (`stream::live`), the stream runs at 120 with the game held at 60.
+fn start_hz(settings: &store::Settings) -> Option<u32> {
+    (settings.refresh_hz == REFRESH_120_GAME_60).then_some(60)
+}
+
+/// The mode to stream in: the document's explicit pick, or the panel where it says "Native"
 /// (`0`) or "Match window" — the two the desktop clients resolve to the monitor, and which the
 /// host refuses as a 0×0 request if passed through.
 fn stream_mode(settings: &store::Settings, native: Mode) -> Mode {
@@ -116,10 +127,10 @@ fn stream_mode(settings: &store::Settings, native: Mode) -> Mode {
     Mode {
         width: if explicit { settings.width } else { native.width },
         height: if explicit { settings.height } else { native.height },
-        refresh_hz: if settings.refresh_hz == 0 {
-            native.refresh_hz
-        } else {
-            settings.refresh_hz
+        refresh_hz: match settings.refresh_hz {
+            0 => native.refresh_hz,
+            REFRESH_120_GAME_60 => 120,
+            hz => hz,
         },
         refresh_mhz: 0,
     }
@@ -152,6 +163,7 @@ fn spawn_connect(
                     host,
                     port,
                     mode,
+                    start_hz: start_hz(&settings),
                     bitrate_kbps: settings.bitrate_kbps,
                     hdr_enabled: settings.hdr_enabled,
                     ten_bit_sdr: settings.ten_bit_sdr,
@@ -427,5 +439,9 @@ mod tests {
                 refresh_mhz: 0,
             }
         );
+        assert_eq!(start_hz(&s), None);
+        s.refresh_hz = REFRESH_120_GAME_60;
+        assert_eq!(stream_mode(&s, panel).refresh_hz, 120);
+        assert_eq!(start_hz(&s), Some(60));
     }
 }

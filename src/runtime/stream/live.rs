@@ -180,11 +180,20 @@ impl App {
                 }
             }
         });
+        // Pictures are up, and the host has announced the stream at the rate it was dialled with.
+        let mut native_mode = connected.client.mode();
+        if let Some(hz) = connected.then_hz {
+            native_mode.refresh_hz = hz;
+            tracing::info!("moving the stream to {hz} Hz; the host announced it at the dialled rate");
+            if let Err(e) = connected.client.request_mode(native_mode) {
+                tracing::warn!("mode request: {e}");
+            }
+        }
         let mut stream = Stream {
             kind_setting,
             pad_audio,
             pad_routes,
-            native_mode: connected.client.mode(),
+            native_mode,
             cursor,
             hid,
             hid_device_seen: false,
