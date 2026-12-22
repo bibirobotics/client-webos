@@ -272,6 +272,19 @@ impl Negotiated {
     }
 }
 
+/// The stream rate the bitrate setting stands for.
+const FULL_RATE_HZ: u32 = 120;
+
+/// The bitrate to ask for on a stream of `hz`. The setting is what 120 pictures a second may cost;
+/// a slower stream asks for its share, so a 60 fps game costs the same on a 60 Hz stream as on a
+/// 120 Hz one, where the encoder already gives each picture a 120th. Automatic (0) stays so.
+fn stream_bitrate_kbps(set: u32, hz: u32) -> u32 {
+    if hz == 0 || hz >= FULL_RATE_HZ {
+        return set;
+    }
+    u32::try_from(u64::from(set) * u64::from(hz) / u64::from(FULL_RATE_HZ)).unwrap_or(set)
+}
+
 /// Runs the handshake. Everything wire-facing has already been clamped by [`Negotiated::clamp`].
 fn dial(params: &ConnectParams, negotiated: &Negotiated) -> Result<NativeClient> {
     NativeClient::connect(punktfunk_core::client::ConnectParams {
@@ -279,7 +292,7 @@ fn dial(params: &ConnectParams, negotiated: &Negotiated) -> Result<NativeClient>
         // Session-default pad kind; this client drives one pad (index 0), so it equals a
         // per-pad arrival and also reaches hosts without `HOST_CAP_GAMEPAD_STATE`.
         gamepad: params.gamepad_type.to_core(),
-        bitrate_kbps: params.bitrate_kbps,
+        bitrate_kbps: stream_bitrate_kbps(params.bitrate_kbps, params.mode.refresh_hz),
         video_caps: negotiated.video_caps,
         // Requested only: `AudioPlayer::new` is built from the RESOLVED `client.audio_channels`.
         audio_channels: negotiated.audio_channels,
@@ -401,6 +414,15 @@ pub fn connect(params: &ConnectParams, attempt: &ConnectAttempt) -> Result<Conne
 mod tests {
     use super::*;
     use crate::core::caps::VideoCaps;
+
+    #[test]
+    fn a_slower_stream_asks_for_its_share_of_the_bitrate() {
+        assert_eq!(stream_bitrate_kbps(250_000, 120), 250_000);
+        assert_eq!(stream_bitrate_kbps(250_000, 60), 125_000);
+        assert_eq!(stream_bitrate_kbps(250_000, 144), 250_000);
+        assert_eq!(stream_bitrate_kbps(0, 60), 0, "Automatic");
+        assert_eq!(stream_bitrate_kbps(250_000, 0), 250_000, "unknown rate");
+    }
 
     #[test]
     fn av1_is_offered_only_beside_hevc() {
