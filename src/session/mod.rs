@@ -29,5 +29,5 @@ mod timeline;
 
 pub use connect::{connect, ConnectAttempt, ConnectParams, Connected};
 pub use pump::{join_audio_feed, spawn_audio_feed};
-pub use stage::{toggle_vsync_lock, BLACK_FRAMES};
+pub use stage::{take_panel_notice, toggle_vsync_lock, BLACK_FRAMES};
 pub use stats::StreamStats;

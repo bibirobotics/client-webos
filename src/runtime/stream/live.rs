@@ -337,6 +337,9 @@ impl Stream {
         if let Some(text) = crate::platform::webos::ndl::stream_dump::take_notice() {
             self.hud.notify(text);
         }
+        if let Some(text) = crate::session::take_panel_notice() {
+            self.hud.notify(text);
+        }
         if let Some(text) = self.bfi.poll() {
             self.hud.notify(text);
         }

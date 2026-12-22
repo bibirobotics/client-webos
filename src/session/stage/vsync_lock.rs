@@ -25,10 +25,12 @@
 //!   after the graphics vsync. `off`, alone or before the number, or no file: off. It is read four
 //!   times a second.
 //! - The pad chord Create/Back + L3 + LB turns it on and off, and rewrites the file.
+//! - A panel that stays off its nominal rate is told to the user, lock or no lock ([`RateWatch`]):
+//!   the stream cannot fit it, and a restart of the TV has brought it back.
 //! - Black-frame insertion needs the grid, so the lock runs with it whatever the file says.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Once;
+use std::sync::{Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::black_frame;
@@ -49,6 +51,14 @@ const SLACK_NS: i64 = 1_000_000;
 /// A transit time this far off the smoothed one is a new situation, not jitter.
 const RESTART_NS: i64 = 100_000_000;
 
+/// How far off its nominal rate the panel may be, in parts per million: past this the stream slips
+/// a refresh every few seconds. The first seconds of a stream are often off, then settle.
+const RATE_SLACK_PPM: i64 = 1_500;
+/// Readings in a row, one per [`POLL`], before the rate is called off or back.
+const RATE_READINGS: u32 = 40;
+/// Without a picture for this long there is no stream to judge the panel under.
+const STREAM_IDLE_NS: i64 = 2_000_000_000;
+
 /// The setting, shared by the file's reader, the pad chord and the video thread.
 static ON: AtomicBool = AtomicBool::new(false);
 static TARGET_US: AtomicI64 = AtomicI64::new(DEFAULT_TARGET_US);
@@ -59,6 +69,15 @@ static NOMINAL_NS: AtomicI64 = AtomicI64::new(0);
 static ANCHOR_NS: AtomicI64 = AtomicI64::new(0);
 static PERIOD_NS: AtomicI64 = AtomicI64::new(0);
 static READER: Once = Once::new();
+/// When the last picture arrived, and whether a new stream began since the reader last looked.
+static PICTURE_NS: AtomicI64 = AtomicI64::new(0);
+static NEW_STREAM: AtomicBool = AtomicBool::new(false);
+static NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// What there is to tell about the panel's rate, once, for the stream's toast.
+pub fn take_panel_notice() -> Option<String> {
+    NOTICE.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
 
 /// The pad chord: on or off, written to the file. Returns the toast.
 pub fn toggle_vsync_lock() -> String {
@@ -99,6 +118,7 @@ impl VsyncLock {
             running: false,
         };
         lock.set_refresh(refresh);
+        NEW_STREAM.store(true, Ordering::Relaxed);
         READER.call_once(|| {
             let spawned = std::thread::Builder::new()
                 .name("vsync-lock".to_owned())
@@ -121,6 +141,7 @@ impl VsyncLock {
     /// When to feed the picture stamped `pts_ns` that just arrived, when on. In the past for a
     /// picture that is late for its slot but still makes the refresh.
     pub(super) fn schedule(&mut self, pts_ns: u64) -> Option<Instant> {
+        PICTURE_NS.store(monotonic_ns(), Ordering::Relaxed);
         let anchor = ANCHOR_NS.load(Ordering::Relaxed);
         let running = wanted() && anchor > 0;
         if running != self.running {
@@ -215,11 +236,44 @@ impl Slots {
     }
 }
 
-/// The reader thread: the setting and, while the lock is wanted, a vsync stamp, once per [`POLL`].
+/// Tells a panel that stays off its nominal rate from one that is settling, and says so once.
+#[derive(Default)]
+struct RateWatch {
+    /// The state last told.
+    off: bool,
+    /// Readings in a row that say otherwise.
+    against: u32,
+}
+
+impl RateWatch {
+    /// `Some(off)` when the panel's state has changed for good.
+    fn read(&mut self, period: i64, nominal: i64) -> Option<bool> {
+        let off = (period - nominal).abs() > nominal * RATE_SLACK_PPM / 1_000_000;
+        if off == self.off {
+            self.against = 0;
+            return None;
+        }
+        self.against += 1;
+        if self.against < RATE_READINGS {
+            return None;
+        }
+        *self = Self { off, against: 0 };
+        Some(off)
+    }
+}
+
+/// The panel's rate in hundredths of a hertz. It runs near 120 Hz under a 60 Hz stream too.
+fn panel_centihertz(period: i64, nominal: i64) -> i64 {
+    let per_interval = ((nominal * 120 + 500_000_000) / 1_000_000_000).max(1);
+    (100_000_000_000 * per_interval + period / 2) / period
+}
+
+/// The reader thread: the setting and a vsync stamp, once per [`POLL`].
 fn read_forever() {
     let mut seen: Option<String> = None;
     // The stamp before this one, and the nominal period it was read under.
     let mut last: Option<(i64, i64)> = None;
+    let mut watch = RateWatch::default();
     loop {
         let content = std::fs::read_to_string(FILE).unwrap_or_default().trim().to_owned();
         if seen.as_deref() != Some(content.as_str()) {
@@ -229,22 +283,43 @@ fn read_forever() {
             ON.store(on, Ordering::Relaxed);
             seen = Some(content);
         }
-        if wanted() {
-            if let Some(stamp) = read_vsync() {
-                ANCHOR_NS.store(stamp, Ordering::Relaxed);
-                let nominal = NOMINAL_NS.load(Ordering::Relaxed).max(1);
-                if let Some((from, _)) = last.filter(|&(_, under)| under == nominal) {
-                    if let Some(period) = measured_period(stamp - from, nominal) {
-                        PERIOD_NS.store(period, Ordering::Relaxed);
-                    }
+        if NEW_STREAM.swap(false, Ordering::Relaxed) {
+            watch = RateWatch::default();
+        }
+        if let Some(stamp) = read_vsync() {
+            ANCHOR_NS.store(stamp, Ordering::Relaxed);
+            let nominal = NOMINAL_NS.load(Ordering::Relaxed).max(1);
+            if let Some((from, _)) = last.filter(|&(_, under)| under == nominal) {
+                if let Some(period) = measured_period(stamp - from, nominal) {
+                    PERIOD_NS.store(period, Ordering::Relaxed);
+                    judge_rate(&mut watch, period, nominal);
                 }
-                last = Some((stamp, nominal));
             }
-        } else {
-            last = None;
+            last = Some((stamp, nominal));
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// Leaves a notice when the panel, under a live stream, goes off its rate or comes back to it.
+fn judge_rate(watch: &mut RateWatch, period: i64, nominal: i64) {
+    if monotonic_ns() - PICTURE_NS.load(Ordering::Relaxed) > STREAM_IDLE_NS {
+        watch.against = 0;
+        return;
+    }
+    let Some(off) = watch.read(period, nominal) else {
+        return;
+    };
+    let rate = panel_centihertz(period, nominal);
+    let rate = format!("{},{:02} Hz", rate / 100, rate % 100);
+    let text = if off {
+        tracing::warn!("panel rate: {rate}, off its nominal rate");
+        format!("Dalle à {rate} : saccades possibles")
+    } else {
+        tracing::info!("panel rate: {rate}, back to its nominal rate");
+        format!("Dalle revenue à {rate}")
+    };
+    *NOTICE.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
 }
 
 /// The refresh period from the time between two stamps, one [`POLL`] apart. The panel is not at its
@@ -328,6 +403,28 @@ mod tests {
     }
 
     /// Arrivals 3 ms either side of a refresh boundary still go out exactly two refreshes apart.
+    #[test]
+    fn tells_a_panel_off_its_rate_once_and_only_when_it_lasts() {
+        let mut watch = RateWatch::default();
+        let mut told = |period: i64, readings: u32| -> Vec<bool> {
+            (0..readings).filter_map(|_| watch.read(period, REFRESH)).collect()
+        };
+        // 120.12 Hz, which a stream often starts at, is near enough.
+        assert!(told(8_325_000, 200).is_empty());
+        // Off, but settled before the time is up.
+        assert!(told(8_416_091, 39).is_empty());
+        assert!(told(REFRESH, 1).is_empty());
+        assert_eq!(told(8_416_091, 200), [true]);
+        assert_eq!(told(REFRESH, 200), [false]);
+    }
+
+    #[test]
+    fn gives_the_panel_rate_under_both_streams() {
+        assert_eq!(panel_centihertz(8_416_091, REFRESH), 11_882);
+        assert_eq!(panel_centihertz(16_832_182, 16_666_666), 11_882);
+        assert_eq!(panel_centihertz(REFRESH, REFRESH), 12_000);
+    }
+
     #[test]
     fn jittered_pictures_get_evenly_spaced_slots() {
         let jitter = [0, 2_500_000, -1_500_000, 3_000_000, -3_000_000, 1_000_000, -2_000_000];
