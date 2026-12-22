@@ -14,6 +14,7 @@ on:
       - '.github/workflows/**'
       - 'assets/**'
       - 'packaging/**'
+      - 'patches/**'
       - 'scripts/**'
       - 'src/**'
       - 'taskfiles/**'
@@ -47,7 +48,7 @@ jobs:
       - name: Cache cargo registry/git/target
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ github.repository }}-armv7-unknown-linux-gnueabi-${{ hashFiles('scripts/raise-bitrate-ceiling.sh') }}
+          key: ${{ github.repository }}-armv7-unknown-linux-gnueabi-${{ hashFiles('scripts/patch-punktfunk.sh', 'patches/**') }}
           workspaces: |
             . -> target
             . -> target-clippy
@@ -65,8 +66,8 @@ jobs:
         with:
           version: 3
 
-      - name: Raise the manual bitrate ceiling to 300 Mbps
-        run: bash scripts/raise-bitrate-ceiling.sh
+      - name: Patch the pinned punktfunk checkout (300 Mbps, wired link)
+        run: bash scripts/patch-punktfunk.sh
 
       - name: Lint (rustfmt + clippy)
         run: task lint

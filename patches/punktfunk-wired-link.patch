@@ -1,0 +1,190 @@
+diff --git a/crates/core/punktfunk-core/src/client/pump/handshake.rs b/crates/core/punktfunk-core/src/client/pump/handshake.rs
+index 9713d1c..1a24fd6 100644
+--- a/crates/core/punktfunk-core/src/client/pump/handshake.rs
++++ b/crates/core/punktfunk-core/src/client/pump/handshake.rs
+@@ -222,8 +222,11 @@ async fn dial(
+             .await
+             .map_err(|e| PunktfunkError::Io(std::io::Error::other(e.to_string())))?;
+         // Every dial says what its OS knows about this end of the path.
++        // quinn knows no local address on a client, but a socket on the cable is bound to its own.
+         let link = conn
+             .local_ip()
++            .or_else(|| ep.local_addr().ok().map(|a| a.ip()))
++            .filter(|ip| !ip.is_unspecified())
+             .map(crate::transport::ifinfo::link_facts)
+             .unwrap_or_default();
+         use crate::quic::v2::hello::{ClientHello, Ready, ServerHello};
+diff --git a/crates/core/punktfunk-core/src/quic/endpoint.rs b/crates/core/punktfunk-core/src/quic/endpoint.rs
+index 518b202..d37ac97 100644
+--- a/crates/core/punktfunk-core/src/quic/endpoint.rs
++++ b/crates/core/punktfunk-core/src/quic/endpoint.rs
+@@ -326,7 +326,20 @@ pub fn client_shared(
+     let observed = Arc::new(Mutex::new(None));
+     let ep = (|| {
+         let client_cfg = client_config(pin, identity, &observed, alpns)?;
+-        let (socket, media) = crate::transport::shared::client_socket(client_bind(remote))?;
++        #[cfg(target_os = "linux")]
++        let wire = crate::transport::ifinfo::wired_toward(remote);
++        #[cfg(target_os = "linux")]
++        let bind: std::net::SocketAddr = match &wire {
++            Some(wire) => (wire.addr, 0).into(),
++            None => client_bind(remote),
++        };
++        #[cfg(not(target_os = "linux"))]
++        let bind = client_bind(remote);
++        let (socket, media) = crate::transport::shared::client_socket(bind)?;
++        #[cfg(target_os = "linux")]
++        if let Some(wire) = &wire {
++            wire.steer(&media.try_clone_socket()?)?;
++        }
+         let runtime = quinn::default_runtime()
+             .ok_or_else(|| anyhow_result::Error::msg("no async runtime found".into()))?;
+         let mut cfg = endpoint_config(video.then_some(remote));
+diff --git a/crates/core/punktfunk-core/src/transport/ifinfo.rs b/crates/core/punktfunk-core/src/transport/ifinfo.rs
+index daa4987..ee8023f 100644
+--- a/crates/core/punktfunk-core/src/transport/ifinfo.rs
++++ b/crates/core/punktfunk-core/src/transport/ifinfo.rs
+@@ -66,6 +66,124 @@ pub fn mtu_toward(peer: IpAddr) -> u32 {
+     }
+ }
+ 
++/// An Ethernet interface to `to` that the routing table passes over: it is up and on `to`'s own
++/// subnet, and the route goes out another. webOS keeps a USB adapter behind its Wi-Fi.
++#[cfg(target_os = "linux")]
++pub struct Wire {
++    pub addr: std::net::Ipv4Addr,
++    index: u32,
++}
++
++#[cfg(target_os = "linux")]
++impl Wire {
++    /// Sends what `socket` sends out of this interface, whatever the route. Needs no privilege,
++    /// unlike `SO_BINDTODEVICE`; only for a socket that stays unconnected.
++    pub fn steer(&self, socket: &std::net::UdpSocket) -> std::io::Result<()> {
++        use std::os::fd::AsRawFd;
++        const IP_UNICAST_IF: libc::c_int = 50;
++        let index = self.index.to_be();
++        // SAFETY: the option takes a 4-byte index in network order, read from `index`, which
++        // outlives the call, as does the fd.
++        let rc = unsafe {
++            libc::setsockopt(
++                socket.as_raw_fd(),
++                libc::IPPROTO_IP,
++                IP_UNICAST_IF,
++                std::ptr::from_ref(&index).cast(),
++                4,
++            )
++        };
++        if rc == 0 {
++            Ok(())
++        } else {
++            Err(std::io::Error::last_os_error())
++        }
++    }
++}
++
++/// The [`Wire`] to `to`. `None` when there is none, when the route already takes the cable, or
++/// under `PUNKTFUNK_WIRED=0`.
++#[cfg(target_os = "linux")]
++pub fn wired_toward(to: IpAddr) -> Option<Wire> {
++    const SIOCGIFADDR: u32 = 0x8915;
++    const SIOCGIFNETMASK: u32 = 0x891b;
++    if std::env::var_os("PUNKTFUNK_WIRED").is_some_and(|v| v == "0") {
++        return None;
++    }
++    let IpAddr::V4(to) = to.to_canonical() else {
++        return None;
++    };
++    let routed = local_ip_toward(to.into());
++    for entry in std::fs::read_dir("/sys/class/net").ok()?.flatten() {
++        let Ok(name) = entry.file_name().into_string() else {
++            continue;
++        };
++        if link_facts_of(&name).kind != super::IFACE_KIND_ETHERNET {
++            continue;
++        }
++        let state = std::fs::read_to_string(entry.path().join("operstate")).unwrap_or_default();
++        if state.trim() != "up" {
++            continue;
++        }
++        let (Some(addr), Some(mask)) = (
++            iface_v4(&name, SIOCGIFADDR),
++            iface_v4(&name, SIOCGIFNETMASK),
++        ) else {
++            continue;
++        };
++        if routed == Some(addr.into()) {
++            return None;
++        }
++        let mask = u32::from(mask);
++        if u32::from(addr) & mask != u32::from(to) & mask {
++            continue;
++        }
++        let Ok(cname) = std::ffi::CString::new(name.as_str()) else {
++            continue;
++        };
++        // SAFETY: `cname` is NUL-terminated and outlives the call.
++        let index = unsafe { libc::if_nametoindex(cname.as_ptr()) };
++        let wire = Wire { addr, index };
++        // Tried on a spare socket, so a kernel that refuses leaves the dial on its route.
++        let spare = std::net::UdpSocket::bind((addr, 0)).ok()?;
++        if index != 0 && wire.steer(&spare).is_ok() {
++            tracing::info!(iface = %name, %addr, "dialing over the cable");
++            return Some(wire);
++        }
++    }
++    None
++}
++
++/// The IPv4 address `request` (`SIOCGIFADDR`, `SIOCGIFNETMASK`) reads of `iface`.
++#[cfg(target_os = "linux")]
++fn iface_v4(iface: &str, request: u32) -> Option<std::net::Ipv4Addr> {
++    use std::os::fd::AsRawFd;
++    /// `struct ifreq` with the union read as a `sockaddr_in`: 32 bytes, 40 on 64-bit.
++    #[repr(C, align(8))]
++    struct IfAddrReq {
++        name: [u8; 16],
++        family: u16,
++        port: u16,
++        addr: [u8; 4],
++        _rest: [u8; 16],
++    }
++    let mut req = IfAddrReq {
++        name: [0; 16],
++        family: 0,
++        port: 0,
++        addr: [0; 4],
++        _rest: [0; 16],
++    };
++    for (dst, src) in req.name.iter_mut().zip(iface.bytes().take(15)) {
++        *dst = src;
++    }
++    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
++    // SAFETY: `req` is the ioctl's in/out record, at least as large as the kernel's, with a
++    // NUL-terminated name. It and the fd outlive the call.
++    let rc = unsafe { libc::ioctl(sock.as_raw_fd(), request as _, std::ptr::from_mut(&mut req)) };
++    (rc == 0 && i32::from(req.family) == libc::AF_INET).then(|| req.addr.into())
++}
++
+ /// The address this device sends to `to` from. A UDP `connect` is a route lookup: nothing is
+ /// sent. A v4-mapped `to` is looked up as v4, so the answer matches the interface list.
+ fn local_ip_toward(to: IpAddr) -> Option<IpAddr> {
+@@ -158,9 +276,18 @@ pub fn link_facts_of(iface: &str) -> LinkFacts {
+         .and_then(|s| s.trim().parse::<i64>().ok())
+         .filter(|&s| s > 0)
+         .map_or(0, |s| s as u32);
++    // A gigabit adapter on USB 2.0 says 1000 and drains about 350: a frame paced faster
++    // overruns its small buffer.
++    let usb2 =
++        std::fs::read_to_string(format!("{dir}/device/../speed")).is_ok_and(|s| s.trim() == "480");
++    let mbps = if usb2 { mbps.min(USB2_MBPS) } else { mbps };
+     LinkFacts { kind, mbps }
+ }
+ 
++/// What a network adapter on USB 2.0 carries: an AX88179B on an LG C1 took 340 to 355.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++const USB2_MBPS: u32 = 360;
++
+ /// `SIOCGIFMEDIA`: the media word's type nibble says Wi-Fi or Ethernet; the subtype says the
+ /// speed for the three wired rates every Apple header agrees on, and `0` past them. The
+ /// ioctl is refused on some Apple platforms, which reads as "the OS did not say".

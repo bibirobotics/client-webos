@@ -340,7 +340,7 @@ impl GamepadType {
 
 /// The ceiling of an Automatic session: through `main` it bounds `punktfunk_core::abr`'s
 /// wire-budget climb (`PUNKTFUNK_ABR_MAX_MBPS`). A manual pick may go higher, to the shared
-/// settings screen's own ceiling (`scripts/raise-bitrate-ceiling.sh`): past 200 Mbps a TV's
+/// settings screen's own ceiling (`scripts/patch-punktfunk.sh`): past 200 Mbps a TV's
 /// Wi-Fi drops frames, so that is the player's choice and never Automatic's.
 pub const BITRATE_MAX_KBPS: u32 = 200_000;
 

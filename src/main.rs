@@ -48,6 +48,17 @@ fn set_abr_env() {
     std::env::set_var("PUNKTFUNK_ABR_MAX_MBPS", ABR_MAX_MBPS.to_string());
 }
 
+/// Bench: with this file in the app directory the stream takes the TV's own route, Wi-Fi when both
+/// are up, instead of the cable (`patches/punktfunk-wired-link.patch`). Read at launch.
+const NO_CABLE_FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/no_cable";
+
+/// Tells core whether to leave the cable alone, before any connection.
+fn set_wired_env() {
+    if std::path::Path::new(NO_CABLE_FILE).exists() {
+        std::env::set_var("PUNKTFUNK_WIRED", "0");
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     // Load-bearing, not belt-and-braces: `ureq` is built without a backend feature
     // (`rustls-no-provider` — see Cargo.toml for why), and its own provider resolution ends in a
@@ -61,5 +72,6 @@ fn main() -> anyhow::Result<()> {
     // while building its data-plane pump and bitrate controller during `connect`. An older core
     // simply ignores them.
     set_abr_env();
+    set_wired_env();
     runtime::run()
 }
