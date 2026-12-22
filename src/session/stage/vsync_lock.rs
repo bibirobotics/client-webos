@@ -231,15 +231,15 @@ fn read_forever() {
 }
 
 /// The refresh period from the time between two stamps, one [`POLL`] apart. The panel is not at its
-/// nominal rate: a C1 ran at 119.41 to 120.48 Hz from one launch to the next, steady within each, and
-/// 0.2 % is 2 ms of drift a second. `None` when the refreshes between the stamps cannot be counted
-/// for certain.
+/// nominal rate: a C1 ran at 118.82 to 120.48 Hz, and could change during a stream; 0.2 % is 2 ms
+/// of drift a second. `None` when the refreshes between the stamps cannot be counted for certain:
+/// the span is short enough that a panel within the tolerance is less than half a refresh off.
 fn measured_period(span: i64, nominal: i64) -> Option<i64> {
-    if !(100_000_000..700_000_000).contains(&span) {
+    if !(100_000_000..320_000_000).contains(&span) {
         return None;
     }
     let period = span / ((span + nominal / 2) / nominal);
-    ((period - nominal).abs() < nominal * 6 / 1000).then_some(period)
+    ((period - nominal).abs() < nominal * 12 / 1000).then_some(period)
 }
 
 /// Whether the file's content is on, and its target phase in µs.
@@ -302,6 +302,8 @@ mod tests {
         // 32 refreshes at 120.230 Hz, then 16 double ones at 119.408 Hz under a 60 Hz stream.
         assert_eq!(measured_period(32 * 8_317_392, REFRESH), Some(8_317_392));
         assert_eq!(measured_period(16 * 16_749_296, 16_666_666), Some(16_749_296));
+        // The slowest seen: 118.82 Hz.
+        assert_eq!(measured_period(32 * 8_416_091, REFRESH), Some(8_416_091));
         // Half a period too many: not a whole count.
         assert_eq!(measured_period(16 * 16_666_666 + REFRESH, 16_666_666), None);
         // Too far apart to count.
