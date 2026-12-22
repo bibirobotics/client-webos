@@ -3,16 +3,17 @@
 //!
 //! - the pad chord Create/Back + L3 + R3 toggles it ([`toggle`], from the stream loop);
 //! - a `dump_stream` file in the app directory starts one (its content: seconds, 1-120, default
-//!   120) and is renamed `dump_stream.used`; a `dump_stop` file stops it and is deleted. The
-//!   files are looked for twice a second, so `ssh` to the TV is the remote control.
+//!   120) and is renamed `dump_stream.used`; a `dump_stop` file stops it and is deleted. A
+//!   `dump_clear` file deletes every recording once none runs, and is deleted too. The files
+//!   are looked for twice a second, so `ssh` to the TV is the remote control.
 //!
 //! Each recording writes `dump_<unix time>.h265` (the access units, back to back) and
 //! `dump_<unix time>.csv` (one line per feed: arrival time, pts, size, NDL queue depth). It stops
-//! on its own after its seconds, or when this launch's dumps reach 400 MB in all. The first frame
-//! of a launch deletes the dumps an earlier launch left. Writing happens on its own thread through
-//! a bounded queue: the feed path only copies the unit, and a full queue drops the copy (counted
-//! in the log), never the frame. Every start and stop leaves a line for the stream's toast
-//! ([`take_notice`]).
+//! on its own after its seconds, or when the dumps kept on the TV reach 400 MB in all: deleting
+//! some makes room at once. The first frame of a launch deletes the dumps an earlier launch left.
+//! Writing happens on its own thread through a bounded queue: the feed path only copies the unit,
+//! and a full queue drops the copy (counted in the log), never the frame. Every start and stop
+//! leaves a line for the stream's toast ([`take_notice`]).
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -44,7 +45,7 @@ struct Active {
 struct State {
     cleared: bool,
     next_poll_ns: u64,
-    /// Bytes every dump of this launch has written.
+    /// Bytes the finished dumps still on the TV hold, counted when the running one started.
     total: u64,
     active: Option<Active>,
 }
@@ -80,17 +81,31 @@ fn notice(text: String) {
     *NOTICE.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
 }
 
-/// Deletes the `dump_*.h265` / `dump_*.csv` files an earlier launch left.
-fn clear_old() {
-    if let Ok(entries) = std::fs::read_dir(DIR) {
-        for entry in entries.flatten() {
+/// The recordings on the TV: their `dump_*.h265` / `dump_*.csv` files.
+fn recordings() -> Vec<std::fs::DirEntry> {
+    let Ok(entries) = std::fs::read_dir(DIR) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("dump_") && (name.ends_with(".h265") || name.ends_with(".csv")) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
+            name.starts_with("dump_") && (name.ends_with(".h265") || name.ends_with(".csv"))
+        })
+        .collect()
+}
+
+fn delete_recordings() {
+    for entry in recordings() {
+        let _ = std::fs::remove_file(entry.path());
     }
+}
+
+/// Bytes the recordings take.
+fn stored() -> u64 {
+    let sizes = recordings().into_iter().filter_map(|entry| entry.metadata().ok());
+    sizes.map(|file| file.len()).sum()
 }
 
 fn open(secs: u64, now: u64, total: u64) -> Option<Active> {
@@ -132,7 +147,6 @@ fn open(secs: u64, now: u64, total: u64) -> Option<Active> {
 fn close(st: &mut State, why: &str) {
     if let Some(a) = st.active.take() {
         let _ = a.tx.send(None);
-        st.total += a.bytes;
         let secs = now_ns().saturating_sub(a.start_ns) as f64 / 1e9;
         tracing::info!(lost = a.lost, bytes = a.bytes, why, "stream dump finished");
         let mo = a.bytes as f64 / 1_048_576.0;
@@ -159,12 +173,17 @@ pub(super) fn record(au: &[u8], pts_ns: u64, t_ns: u64, depth: impl FnOnce() -> 
     let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     if !st.cleared {
         st.cleared = true;
-        clear_old();
+        delete_recordings();
     }
     let mut want: Option<u64> = None;
     if t_ns >= st.next_poll_ns {
         st.next_poll_ns = t_ns + POLL_NS;
         want = poll_files();
+        // The running one's files are open: it is left for the next request.
+        if st.active.is_none() && std::fs::remove_file(format!("{DIR}/dump_clear")).is_ok() {
+            delete_recordings();
+            notice("Enregistrements effacés".into());
+        }
     }
     if TOGGLE.swap(false, Ordering::Relaxed) {
         want = Some(if st.active.is_some() { 0 } else { MAX_SECS });
@@ -172,8 +191,8 @@ pub(super) fn record(au: &[u8], pts_ns: u64, t_ns: u64, depth: impl FnOnce() -> 
     match want {
         Some(0) => close(&mut st, "demandé"),
         Some(secs) if st.active.is_none() => {
-            let total = st.total;
-            st.active = open(secs, t_ns, total);
+            st.total = stored();
+            st.active = open(secs, t_ns, st.total);
         }
         _ => {}
     }
