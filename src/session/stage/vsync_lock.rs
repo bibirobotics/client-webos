@@ -41,6 +41,8 @@ const FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfun
 // The jail mounts `/sys/devices`, not `/sys/class/graphics`.
 const VSYNC_EVENT: &str = "/sys/devices/virtual/graphics/fb0/vsync_event";
 const POLL: Duration = Duration::from_millis(250);
+/// Turns of the reader thread between two sweeps of the streaming threads' priority.
+const PRIORITY_TURNS: u32 = 20;
 /// The target phase until the file names one: the best one filmed on a C1 at 120 Hz.
 const DEFAULT_TARGET_US: i64 = 6_500;
 /// Pictures the transit time and the hold are smoothed over.
@@ -374,6 +376,7 @@ fn read_forever() {
     // The stamp before this one, and the nominal period it was read under.
     let mut last: Option<(i64, i64)> = None;
     let mut watch = RateWatch::default();
+    let mut turn = 0;
     loop {
         let content = std::fs::read_to_string(FILE).unwrap_or_default().trim().to_owned();
         if seen.as_deref() != Some(content.as_str()) {
@@ -385,7 +388,14 @@ fn read_forever() {
         }
         if NEW_STREAM.swap(false, Ordering::Relaxed) {
             watch = RateWatch::default();
+            turn = 0;
         }
+        // Not about vsync, but this thread is the one that runs as long as there are streams.
+        if turn == 0 {
+            turn = PRIORITY_TURNS;
+            crate::platform::webos::priority::raise_stream_threads();
+        }
+        turn -= 1;
         if let Some(stamp) = read_vsync() {
             ANCHOR_NS.store(stamp, Ordering::Relaxed);
             let nominal = NOMINAL_NS.load(Ordering::Relaxed).max(1);
