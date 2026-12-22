@@ -11,13 +11,15 @@
 //!
 //! - its expected arrival is the host's stamp plus the smoothed transit time, which leaves the
 //!   network's jitter out;
-//! - its slot is the grid point (one per refresh, at the target phase) nearest that arrival plus
-//!   a hold of 0 to one refresh, itself moved slowly so that the slots stay centred;
+//! - its slot is a grid point (one per refresh, at the target phase) near that arrival plus a hold
+//!   of 0 to one refresh, itself moved slowly so that the slots stay centred. The slots keep the
+//!   stream's own cadence and give up a refresh only when that leaves them well off;
 //! - a picture ahead of its slot waits for it; one behind goes out at once, which still makes the
 //!   same refresh unless it is most of a refresh late, and then it takes the next slot.
 //!
-//! The target sits just after the point where NDL takes a picture for the next refresh, which
-//! leaves late pictures almost a whole refresh. That point is not known: it was found by filming.
+//! The target sits after the point where NDL takes a picture for the next refresh, which leaves
+//! late pictures most of a refresh. Filming a C1 while recording the feeds put that point 3.3 ms
+//! after the graphics vsync, spread from 2.5 to 4.5 ms.
 //!
 //! - A `vsync_phase` file in the app directory turns it on: the target phase in microseconds
 //!   after the graphics vsync. `off`, alone or before the number, or no file: off. It is read four
@@ -36,9 +38,12 @@ const FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfun
 const VSYNC_EVENT: &str = "/sys/devices/virtual/graphics/fb0/vsync_event";
 const POLL: Duration = Duration::from_millis(250);
 /// The target phase until the file names one: the best one filmed on a C1 at 120 Hz.
-const DEFAULT_TARGET_US: i64 = 2_900;
+const DEFAULT_TARGET_US: i64 = 6_500;
 /// Pictures the transit time and the hold are smoothed over.
 const SMOOTHING: i64 = 64;
+/// How far off its ideal time a slot may be, in hundredths of a refresh, before the cadence gives
+/// way. The nearest grid point would be 50: near the midpoint, jitter alone would then flip it.
+const CADENCE_SLACK: i64 = 75;
 /// How far the hold may leave its range before the slots move by one refresh.
 const SLACK_NS: i64 = 1_000_000;
 /// A transit time this far off the smoothed one is a new situation, not jitter.
@@ -157,6 +162,8 @@ struct Slots {
     transit_ns: i64,
     /// From a picture's expected arrival to its slot.
     hold_ns: i64,
+    /// The last picture's slot and host stamp.
+    last: Option<(i64, i64)>,
 }
 
 impl Slots {
@@ -167,14 +174,23 @@ impl Slots {
             self.seen = 0;
             self.transit_ns = now - pts;
             self.hold_ns = (grid - now).rem_euclid(period);
+            self.last = None;
         } else {
             self.transit_ns += off.clamp(-period, period) / (self.seen + 1);
         }
         self.seen = (self.seen + 1).min(SMOOTHING - 1);
 
         let expected = pts + self.transit_ns;
-        let mut slot = expected + self.hold_ns;
+        let ideal = expected + self.hold_ns;
+        let mut slot = match self.last {
+            Some((slot, stamp)) => slot + (pts - stamp + period / 2).div_euclid(period) * period,
+            None => ideal,
+        };
+        // Onto the grid, which moves a little with each vsync stamp.
         slot += wrap(grid - slot, period);
+        if (ideal - slot).abs() > period * CADENCE_SLACK / 100 {
+            slot = ideal + wrap(grid - ideal, period);
+        }
         self.hold_ns += (slot - expected - self.hold_ns) / SMOOTHING;
         // The clocks drift apart: every few minutes the slots owe or gain one refresh.
         let shift = if self.hold_ns < -SLACK_NS {
@@ -189,6 +205,7 @@ impl Slots {
             slot += shift;
             tracing::info!(hold_us = self.hold_ns / 1000, "vsync lock: slots moved by one refresh");
         }
+        self.last = Some((slot, pts));
         // Too late for its refresh: the next grid point still ahead, or just gone.
         let late = now - slot;
         if late > period * 85 / 100 {
@@ -329,6 +346,32 @@ mod tests {
                 last = Some(slot);
             }
         }
+    }
+
+    /// 60 fps on a panel at 118.82 Hz: a refresh must go about once a second, each time as one short
+    /// picture, not as a run of long and short ones.
+    #[test]
+    fn a_slow_panel_costs_single_short_pictures() {
+        let period = 8_416_091;
+        let jitter = [0, 1_500_000, -1_000_000, 2_000_000, -2_000_000, 500_000, -1_500_000];
+        let mut slots = Slots::default();
+        let mut last = None;
+        let (mut short, mut long) = (0, 0);
+        for i in 0..1_200_i64 {
+            let pts = i * 50_000_000 / 3;
+            let now = pts + 50_000_000 + jitter[i as usize % jitter.len()];
+            let slot = slots.next(now, pts, 0, period);
+            if let Some(last) = last.filter(|_| i > 200) {
+                match (slot - last) / period {
+                    1 => short += 1,
+                    2 => {}
+                    _ => long += 1,
+                }
+            }
+            last = Some(slot);
+        }
+        assert_eq!(long, 0);
+        assert!((17..=22).contains(&short), "{short} short pictures");
     }
 
     #[test]
