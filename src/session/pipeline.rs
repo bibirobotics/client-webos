@@ -18,7 +18,7 @@ use crate::platform::webos::ndl::{join_thread, NdlCodec, NdlVideo};
 use crate::services::store::AudioRoutePref;
 use crate::session::audio::AudioStage;
 use crate::session::connect::ConnectParams;
-use crate::session::pump::{spawn_audio_feed, video_pump};
+use crate::session::pump::{spawn_audio_feed, video_pump, Threshold};
 use crate::session::stage::{SinkConfig, VideoStage};
 use crate::session::StreamStats;
 
@@ -75,7 +75,8 @@ impl MediaPipeline {
         first: Option<Frame>,
     ) -> Result<(Self, AudioRoutePref)> {
         let stop = &Arc::new(AtomicBool::new(false));
-        let (player, is_hdr) = load_player(client, params)?;
+        let threshold = Threshold::wanted(client);
+        let (player, is_hdr) = load_player(client, params, threshold.loaded())?;
         let unloads_at_load = crate::platform::webos::ndl::unload_count();
         // The prime rides any plane; the real stream only a proven one. Route is locked once running.
         let plane = player.audio_plane();
@@ -106,6 +107,7 @@ impl MediaPipeline {
             is_hdr,
             params.present_priority,
             route,
+            threshold,
         )?;
         // Failing here after the video thread is already up would otherwise detach it.
         let (audio_thread, clock_thread) = match spawn_plane_threads(client, plane, stop, route) {
@@ -137,8 +139,8 @@ impl MediaPipeline {
         self.reformat.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
-    /// A load decodes one format: this one unloads and settles, and a load for the format
-    /// `first` opens takes over from that frame. The session, and the SDL audio, stay up.
+    /// A load decodes one format, with one drop threshold: this one unloads and settles, and a
+    /// load for what `first` opens takes over from that frame. The session, and the SDL audio, stay up.
     pub(super) fn rebuild(
         self,
         first: Frame,
@@ -195,7 +197,11 @@ fn plane_budget(pref: AudioRoutePref) -> std::time::Duration {
 ///
 /// Returns the player and whether HDR mastering metadata is being applied — the answer the
 /// video pump needs to know whether to forward per-content metadata at all.
-fn load_player(client: &NativeClient, params: &MediaParams) -> Result<(Box<dyn VideoSink>, bool)> {
+fn load_player(
+    client: &NativeClient,
+    params: &MediaParams,
+    threshold: Option<i32>,
+) -> Result<(Box<dyn VideoSink>, bool)> {
     let panel = params.display_hdr;
     let resolved_mode = client.mode();
     let fps = resolved_mode.refresh_hz.max(1);
@@ -219,6 +225,7 @@ fn load_player(client: &NativeClient, params: &MediaParams) -> Result<(Box<dyn V
                 } else {
                     2
                 },
+                threshold,
             )
             .context("NDL load")?,
         )),
@@ -277,6 +284,7 @@ fn spawn_video_thread(
     is_hdr: bool,
     present_priority: pf_client_core::trust::PresentPriority,
     route: AudioRoutePref,
+    threshold: Threshold,
 ) -> Result<std::thread::JoinHandle<()>> {
     let cfg = SinkConfig {
         stream_hz: client.mode().refresh_hz,
@@ -290,7 +298,16 @@ fn spawn_video_thread(
         .name("punktfunk-webos-video".into())
         .spawn(move || {
             let stage = VideoStage::new(player, stats.clone(), &cfg);
-            video_pump(client, stage, reformat, stop, stats, is_hdr, audio_rides_plane);
+            video_pump(
+                client,
+                stage,
+                reformat,
+                stop,
+                stats,
+                is_hdr,
+                audio_rides_plane,
+                threshold,
+            );
         })
         .context("spawn video thread")
 }

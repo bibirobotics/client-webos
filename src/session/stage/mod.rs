@@ -27,7 +27,8 @@ mod timing;
 mod vsync_lock;
 
 pub use black_frame::BLACK_FRAMES;
-pub use vsync_lock::{take_panel_notice, toggle_vsync_lock};
+pub use poc_bridge::opens_on_idr;
+pub use vsync_lock::{alternates_at, take_panel_notice, toggle_vsync_lock};
 
 use black_frame::{BlackFrames, Filler};
 use parts::{AuParts, PartStep};

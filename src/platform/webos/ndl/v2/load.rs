@@ -22,6 +22,29 @@ use super::NdlVideo;
 const NDL_DROP_THRESHOLD_FILE: &str =
     "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/ndl_drop_threshold";
 
+/// The least threshold black-frame insertion plays clean with. The decoder then takes a picture
+/// every refresh, and 2 drops one as soon as two wait: filmed on a C1, pictures and black go
+/// missing at 2, none at 3. At 60 pictures a second 2 is the better one, so only insertion asks.
+const BLACK_FRAMES_THRESHOLD: i32 = 3;
+
+/// The render-queue threshold for a load, `None` to keep NDL's default cushion.
+pub fn drop_threshold(black_frames: bool) -> Option<i32> {
+    threshold_for(
+        std::fs::read_to_string(NDL_DROP_THRESHOLD_FILE).ok()?.trim(),
+        black_frames,
+    )
+}
+
+/// Below 2 NDL never drops, which insertion needs no more of.
+fn threshold_for(content: &str, black_frames: bool) -> Option<i32> {
+    let frames = content.parse::<i32>().ok()?;
+    Some(if black_frames && frames >= 2 {
+        frames.max(BLACK_FRAMES_THRESHOLD)
+    } else {
+        frames
+    })
+}
+
 /// How long past the `NDL_DirectMediaLoad` CALL [`NdlVideo::ensure_loaded`] holds frames while
 /// `LOADCOMPLETED` is missing.
 ///
@@ -52,6 +75,9 @@ impl NdlVideo {
     /// starting the stream unconfirmed — see [`super::super::AUDIO_PRIME_BUDGET`] and
     /// [`super::super::AUDIO_PROVE_BUDGET`]. The audio request itself is a probe: it fails silently on
     /// unsupported models, which retries video-only.
+    ///
+    /// `threshold` is the render-queue threshold, from [`drop_threshold`].
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         app_id: &str,
         width: i32,
@@ -59,6 +85,7 @@ impl NdlVideo {
         codec: NdlCodec,
         audio: Option<Duration>,
         plane_channels: u8,
+        threshold: Option<i32>,
     ) -> Result<Self> {
         // Every load, not only a connect's: a stale role hangs the load itself.
         ensure_media_role()?;
@@ -81,7 +108,7 @@ impl NdlVideo {
             // (failed load may hold decoder resources); snapshot precedes attempt, so settle
             // can't wait out an already-spent UNLOADCOMPLETED.
             let unloads_before = super::super::unload_count();
-            match Self::try_load(fns, video, Some(budget), plane_channels) {
+            match Self::try_load(fns, video, Some(budget), plane_channels, threshold) {
                 Ok(loaded) => return Ok(loaded),
                 // WARN: video-only load streams unpaced (#188), every symptom misattributed.
                 Err(e) => tracing::warn!(
@@ -92,7 +119,7 @@ impl NdlVideo {
             // Rejected load's callbacks indistinguishable from retry's; let them land first.
             settle_before_retry(unloads_before);
         }
-        Self::try_load(fns, video, None, plane_channels)
+        Self::try_load(fns, video, None, plane_channels, threshold)
     }
 
     /// One `NDL_DirectMediaLoad` attempt, given its budget to report `LOADCOMPLETED` — priming
@@ -105,6 +132,7 @@ impl NdlVideo {
         video: ffi::VideoInfo,
         audio: Option<Duration>,
         plane_channels: u8,
+        threshold: Option<i32>,
     ) -> Result<Self> {
         let mut info = ffi::DataInfo {
             video,
@@ -117,10 +145,7 @@ impl NdlVideo {
         arm_load();
         // Experimental render-queue threshold, read from a file next to the app so it can be
         // tried without a rebuild; no file keeps NDL's default cushion. Must precede the load.
-        if let Some(frames) = std::fs::read_to_string(NDL_DROP_THRESHOLD_FILE)
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok())
-        {
+        if let Some(frames) = threshold {
             let ret = fns.set_frame_drop_threshold(frames);
             tracing::info!("NDL frame drop threshold {frames} -> {ret:?}");
         }
@@ -304,5 +329,21 @@ impl NdlVideo {
         // stale value after this newer one.
         *pending = None;
         self.apply_hdr_info(info)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::threshold_for;
+
+    #[test]
+    fn insertion_raises_a_threshold_that_drops() {
+        assert_eq!(threshold_for("2", false), Some(2));
+        assert_eq!(threshold_for("2", true), Some(3));
+        assert_eq!(threshold_for("5", true), Some(5));
+        // Below 2 NDL never drops.
+        assert_eq!(threshold_for("0", true), Some(0));
+        assert_eq!(threshold_for("1", true), Some(1));
+        assert_eq!(threshold_for("x", true), None);
     }
 }

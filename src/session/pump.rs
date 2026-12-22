@@ -12,9 +12,11 @@ use punktfunk_core::packet::{FLAG_SOF, USER_FLAG_RECOVERY_ANCHOR};
 use punktfunk_core::reanchor::DROP_CREDIT_WINDOW;
 use punktfunk_core::PunktfunkError;
 
+use crate::platform::webos::device::{self, NdlGeneration};
+use crate::platform::webos::ndl;
 use crate::services::join::{join_with_timeout, SHUTDOWN_JOIN_TIMEOUT};
 use crate::session::audio::AudioStage;
-use crate::session::stage::{SinkResult, VideoStage, WireFrame};
+use crate::session::stage::{alternates_at, opens_on_idr, SinkResult, VideoStage, WireFrame};
 use crate::session::timeline::{CadenceTrace, Deltas};
 use crate::session::StreamStats;
 
@@ -58,6 +60,70 @@ impl Tick {
     }
 }
 
+/// Spacing of the keyframe asks while a reload waits for one.
+const RELOAD_ASK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// NDL's drop threshold as this load has it. It only changes with a load, and black-frame insertion
+/// needs its own (`ndl::drop_threshold`), so turning that on or off mid-stream reloads the decoder.
+pub(super) struct Threshold {
+    black_frames: bool,
+    loaded: Option<i32>,
+    /// The load has another threshold than wanted.
+    stale: bool,
+    /// When a keyframe was last asked for, while the load is the wrong one.
+    asked: Option<Instant>,
+}
+
+impl Threshold {
+    /// The one a load of the live format wants now.
+    pub(super) fn wanted(client: &NativeClient) -> Self {
+        let black_frames = Self::black_frames(client);
+        Self {
+            black_frames,
+            loaded: ndl::drop_threshold(black_frames),
+            stale: false,
+            asked: None,
+        }
+    }
+
+    pub(super) fn loaded(&self) -> Option<i32> {
+        self.loaded
+    }
+
+    /// Insertion writes H.265 only, and only v2 has a threshold.
+    fn black_frames(client: &NativeClient) -> bool {
+        client.video_format().codec == punktfunk_core::quic::CODEC_HEVC
+            && matches!(device::ndl_generation(), NdlGeneration::V2)
+            && alternates_at(client.mode().refresh_hz)
+    }
+
+    /// Whether to end the load on `frame`: insertion changed, the threshold with it, and a new load
+    /// can start here. Asks for the keyframe it needs until then.
+    fn reload_on(&mut self, client: &NativeClient, frame: &punktfunk_core::session::Frame) -> bool {
+        let black_frames = Self::black_frames(client);
+        if black_frames != self.black_frames {
+            self.black_frames = black_frames;
+            let wanted = ndl::drop_threshold(black_frames);
+            // Back to what is loaded before the keyframe came: nothing to do.
+            self.asked = None;
+            self.stale = wanted != self.loaded;
+        }
+        if !self.stale {
+            return false;
+        }
+        if frame.part.is_none_or(|part| part.first) && opens_on_idr(&frame.data) {
+            return true;
+        }
+        if self.asked.is_none_or(|at| at.elapsed() >= RELOAD_ASK_INTERVAL) {
+            self.asked = Some(Instant::now());
+            if let Err(e) = client.request_keyframe() {
+                tracing::warn!("request_keyframe: {e:#}");
+            }
+        }
+        false
+    }
+}
+
 /// Drives the video thread: transport → [`VideoStage`], plus the counters and the loss/HDR
 /// side-channels that ride the same loop.
 struct VideoPump {
@@ -76,6 +142,7 @@ struct VideoPump {
     audio_rides_plane: bool,
     /// The pipeline's frame between loads — see `MediaPipeline`'s `reformat` field.
     reformat: Arc<Mutex<Option<punktfunk_core::session::Frame>>>,
+    threshold: Threshold,
     /// The rate the stage paces for — compared against `client.mode()` on every frame.
     stream_hz: u32,
     /// Newest AU index taken; see [`is_late`].
@@ -101,6 +168,7 @@ impl VideoPump {
         is_hdr: bool,
         audio_rides_plane: bool,
         reformat: Arc<Mutex<Option<punktfunk_core::session::Frame>>>,
+        threshold: Threshold,
     ) -> Self {
         let last_dropped_seen = client.frames_dropped();
         // `StreamStats` derives `Default`, and 0 is a legitimate slack reading — so the sentinel
@@ -118,6 +186,7 @@ impl VideoPump {
             is_hdr,
             audio_rides_plane,
             reformat,
+            threshold,
             newest: None,
             last_dropped_seen,
             drop_credit: 0,
@@ -154,6 +223,11 @@ impl VideoPump {
                 // This load decodes one format; the stream loop reloads NDL for the next one.
                 Ok(frame) if frame.new_format.is_some() => {
                     tracing::info!("video pump ending: the host changed the stream format");
+                    *self.reformat.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+                    break;
+                }
+                Ok(frame) if self.threshold.reload_on(&self.client, &frame) => {
+                    tracing::info!("video pump ending: black-frame insertion changed, another drop threshold");
                     *self.reformat.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
                     break;
                 }
@@ -471,6 +545,7 @@ impl VideoPump {
 /// The video thread's body: feed the frame `reformat` holds, then pump until `stop` or a frame
 /// in a new format. Owns all `Arc`s, keeping client and stats alive.
 #[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn video_pump(
     client: Arc<NativeClient>,
     stage: VideoStage,
@@ -479,8 +554,9 @@ pub(super) fn video_pump(
     stats: Arc<StreamStats>,
     is_hdr: bool,
     audio_rides_plane: bool,
+    threshold: Threshold,
 ) {
-    VideoPump::new(client, stage, stats, is_hdr, audio_rides_plane, reformat).run(&stop);
+    VideoPump::new(client, stage, stats, is_hdr, audio_rides_plane, reformat, threshold).run(&stop);
 }
 
 /// How long an audio drain parks on an empty plane before re-checking `stop`.

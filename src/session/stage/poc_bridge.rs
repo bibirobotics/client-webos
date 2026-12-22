@@ -26,6 +26,15 @@ const PPS_NUT: u8 = 34;
 /// Enough of a slice NAL to reach `slice_pic_order_cnt_lsb` of an AU's first slice.
 const SLICE_HEAD: usize = 16;
 
+/// Whether an H.265 AU, or the first piece of one, opens on an IDR: a fresh load can start there.
+pub fn opens_on_idr(au: &[u8]) -> bool {
+    au.windows(4)
+        .filter(|w| w[..3] == [0, 0, 1])
+        .map(|w| (w[3] >> 1) & 0x3f)
+        .find(|&kind| kind < 32)
+        .is_some_and(|kind| kind == IDR_W_RADL || kind == IDR_N_LP)
+}
+
 /// What NDL's POC derivation holds, mirrored from every AU it takes.
 #[derive(Default)]
 pub(super) struct PocBridge {
@@ -485,5 +494,13 @@ pub(super) mod tests {
         values.iter().for_each(|&v| w.ue(v));
         let mut r = BitCursor { data: &w.bytes, at: 0 };
         assert_eq!(values.map(|_| r.ue()), values);
+    }
+
+    #[test]
+    fn tells_an_idr_from_other_pictures() {
+        assert!(super::opens_on_idr(&[0, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x26, 1]));
+        assert!(super::opens_on_idr(&[0, 0, 1, 0x28, 1]));
+        assert!(!super::opens_on_idr(&[0, 0, 1, 0x02, 1, 0, 0, 1, 0x26, 1]));
+        assert!(!super::opens_on_idr(&[0, 0, 0, 1, 0x42, 1]));
     }
 }

@@ -43,7 +43,7 @@ use super::poll_until;
 pub use v2::dump as stream_dump;
 #[cfg(test)]
 pub use v2::OPUS_51_SILENCE;
-pub use v2::{NdlVideo, OPUS_51_LAYOUT};
+pub use v2::{drop_threshold, NdlVideo, OPUS_51_LAYOUT};
 
 /// `NDL_VIDEO_TYPE` values this client can request (matches the codec the host's
 /// `Welcome` resolved — see `punktfunk_core::quic::CODEC_*`).

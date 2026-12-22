@@ -147,6 +147,11 @@ pub(super) fn alternating() -> bool {
     black_frame::armed() && (1..LIT_INTERVAL_NS).contains(&NOMINAL_NS.load(Ordering::Relaxed))
 }
 
+/// [`alternating`] for a stream of `hz`, before any of its pictures has told the rate.
+pub fn alternates_at(hz: u32) -> bool {
+    black_frame::armed() && hz > 0 && 1_000_000_000 / i64::from(hz) < LIT_INTERVAL_NS
+}
+
 /// When to feed a picture, and the slot it is for. They differ for a picture fed ahead of a slot it
 /// was moved to.
 #[derive(Clone, Copy)]

@@ -19,6 +19,7 @@ pub mod dump;
 mod load;
 mod plane;
 
+pub use load::drop_threshold;
 pub use plane::OPUS_51_LAYOUT;
 #[cfg(test)]
 pub use plane::OPUS_51_SILENCE;
