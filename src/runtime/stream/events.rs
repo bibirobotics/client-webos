@@ -287,7 +287,9 @@ impl Stream {
                     let ev = if relative {
                         mouse::move_relative_event(xrel, yrel)
                     } else {
-                        mouse::move_event(x, y, cx.display.0, cx.display.1)
+                        let (w, h) = cx.display;
+                        let (x, y) = mouse::under_arrow_tip(x, y, w, h);
+                        mouse::move_event(x, y, w, h)
                     };
                     cx.connected.send_input(&ev);
                 }

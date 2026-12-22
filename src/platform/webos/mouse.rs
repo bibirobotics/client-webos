@@ -122,6 +122,26 @@ impl RelativeMotion {
     }
 }
 
+/// Where the tip of the TV's arrow sits from the position the TV reports, in 1080p pixels: its
+/// picture has that much margin, and the TV places the picture's corner. Measured on a C1 at the
+/// medium pointer size; the small one has half of it, the large one half more.
+const ARROW_TIP: (i32, i32) = (9, 7);
+
+/// The position under the tip of the TV's arrow, for one it reports at `x`, `y`. The host draws its
+/// own pointer there, so both tips meet. Within the margin of the left and top edges the shift
+/// shrinks to nothing, so that the edges stay in reach.
+pub fn under_arrow_tip(x: i32, y: i32, client_w: u32, client_h: u32) -> (i32, i32) {
+    let shift = |v: i32, tip: i32, size: u32, full: i32| {
+        let size = i32::try_from(size).unwrap_or(full);
+        let tip = tip * size / full;
+        (v + tip.min(v.max(0))).min(size - 1)
+    };
+    (
+        shift(x, ARROW_TIP.0, client_w, 1920),
+        shift(y, ARROW_TIP.1, client_h, 1080),
+    )
+}
+
 /// Absolute pointer position — `client_w`/`client_h` is this app's own coordinate
 /// space (the physical panel resolution the SDL window/mouse coordinates are in,
 /// not necessarily the negotiated stream resolution); the host normalizes against
@@ -153,6 +173,21 @@ pub fn scroll_event(delta: i32, horizontal: bool) -> InputEvent {
         x: delta * 120,
         y: 0,
         flags: 0,
+    }
+}
+
+#[cfg(test)]
+mod arrow_tip_tests {
+    use super::under_arrow_tip;
+
+    #[test]
+    fn the_host_pointer_goes_under_the_tip_and_reaches_every_edge() {
+        let at = |x, y| under_arrow_tip(x, y, 1920, 1080);
+        assert_eq!(at(960, 540), (969, 547));
+        assert_eq!(at(0, 0), (0, 0));
+        assert_eq!(at(4, 3), (8, 6));
+        assert_eq!(at(1914, 1074), (1919, 1079));
+        assert_eq!(under_arrow_tip(1920, 1080, 3840, 2160), (1938, 1094));
     }
 }
 
