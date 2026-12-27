@@ -43,9 +43,9 @@ use super::black_frame;
 use crate::session::boost;
 
 const FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_phase";
-/// The least hold in µs for pictures at least [`SPACED`] apart; no file, or 0: none. Read like
-/// [`FILE`]. The hold drifts through its whole range with the clocks, and near 0 jitter alone makes
-/// pictures late; but all of it is input lag.
+/// The least hold in µs for pictures at least [`SPACED`] apart; no file: 0. `off`: the hold may go
+/// [`SLACK_NS`] below 0. Read like [`FILE`]. The hold drifts through its whole range with the clocks,
+/// and near 0 jitter alone makes pictures late; but all of it is input lag.
 const MARGIN_FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_margin";
 /// Past this the hold could reach a 60 fps game's next picture.
 const MARGIN_MAX_US: i64 = 6_000;
@@ -65,6 +65,9 @@ const SMOOTHING: i64 = 64;
 /// How far off its ideal time a slot may be, in hundredths of a refresh, before the cadence gives
 /// way. The nearest grid point would be 50: near the midpoint, jitter alone would then flip it.
 const CADENCE_SLACK: i64 = 75;
+/// How near a whole number of steps the smoothed spacing must be for the game to be steady, in
+/// hundredths of a step. See [`steps`].
+const STEADY: i64 = 10;
 /// How late a picture may be for its slot and still go out at once, in hundredths of a refresh.
 const LATE: i64 = 85;
 /// The same under black-frame insertion, where a picture that misses its refresh lands on the black
@@ -377,7 +380,7 @@ impl Slots {
         let expected = pts + self.transit_ns;
         let ideal = expected + self.hold_ns;
         let mut slot = match self.last {
-            Some((slot, stamp)) => slot + (pts - stamp + step / 2).div_euclid(step) * step,
+            Some((slot, stamp)) => slot + steps(pts - stamp, self.spacing_ns, step) * step,
             None => ideal,
         };
         // Onto the grid, which moves a little with each vsync stamp.
@@ -415,6 +418,23 @@ impl Slots {
         }
         self.fed = Some(slot);
         (slot, moved)
+    }
+}
+
+/// How many steps after the last slot a picture stamped `apart` ns after the last one belongs.
+///
+/// The host captures on its own display's ticks, 4.17 ms at 240 Hz, and every few seconds a 60 fps
+/// game slips one: 20.83 ms, two and a half refreshes, which would round to two or three at random.
+/// A game that keeps to two or more steps a picture gets its usual number until a picture is well
+/// off it.
+fn steps(apart: i64, spacing: i64, step: i64) -> i64 {
+    let nearest = |ns: i64| (ns + step / 2).div_euclid(step);
+    let usual = nearest(spacing);
+    let steady = usual >= 2 && (spacing - usual * step).abs() * 100 < step * STEADY;
+    if steady && (apart - usual * step).abs() * 100 < step * CADENCE_SLACK {
+        usual
+    } else {
+        nearest(apart)
     }
 }
 
@@ -541,9 +561,9 @@ fn measured_period(span: i64, nominal: i64) -> Option<i64> {
 
 /// What the hold's range is raised by for a least hold in µs: the range reaches [`SLACK_NS`] lower.
 fn parse_margin(content: &str) -> i64 {
-    match content.trim().parse::<i64>() {
-        Ok(us) if us > 0 => us.min(MARGIN_MAX_US) * 1000 + SLACK_NS,
-        _ => 0,
+    match content.trim() {
+        "off" => 0,
+        text => text.parse::<i64>().unwrap_or(0).clamp(0, MARGIN_MAX_US) * 1000 + SLACK_NS,
     }
 }
 
@@ -627,9 +647,10 @@ mod tests {
 
     #[test]
     fn reads_the_margin() {
-        assert_eq!(parse_margin(""), 0);
-        assert_eq!(parse_margin("0"), 0);
-        assert_eq!(parse_margin("-3"), 0);
+        assert_eq!(parse_margin("off\n"), 0);
+        assert_eq!(parse_margin(""), 1_000_000);
+        assert_eq!(parse_margin("0"), 1_000_000);
+        assert_eq!(parse_margin("-3"), 1_000_000);
         assert_eq!(parse_margin("3000\n"), 4_000_000);
         assert_eq!(parse_margin("90000"), 7_000_000);
     }
@@ -737,6 +758,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_steady_game_keeps_its_usual_steps() {
+        let half = REFRESH * 5 / 2;
+        // 60 fps: a capture tick late, a hair either side of the midpoint.
+        assert_eq!(steps(half - 50_000, 16_640_000, REFRESH), 2);
+        assert_eq!(steps(half + 50_000, 16_640_000, REFRESH), 2);
+        // A tick early, then a picture missed for good.
+        assert_eq!(steps(12_450_000, 16_640_000, REFRESH), 2);
+        assert_eq!(steps(25_000_000, 16_640_000, REFRESH), 3);
+        assert_eq!(steps(33_333_333, 16_640_000, REFRESH), 4);
+        // Not steady at two, or at a step a picture: the nearest.
+        assert_eq!(steps(half + 50_000, 18_200_000, REFRESH), 3);
+        assert_eq!(steps(12_550_000, REFRESH, REFRESH), 2);
+    }
+
+    /// A 60 fps game captured on ticks of 240.3 Hz, on a panel at 120.0107 Hz: only the panel's own
+    /// drift moves a slot, and a picture a tick late still finds its slot ahead or just gone.
+    #[test]
+    fn capture_ticks_do_not_move_the_slots() {
+        let (tick, period) = (4_161_292, 8_332_590);
+        let mut slots = Slots::default();
+        let mut last = None;
+        let mut uneven = 0;
+        for i in 0..18_000_i64 {
+            let stamp = (i * 50_000_000 / 3).div_euclid(tick) * tick + i % 7 * 30_000 - 90_000;
+            let now = stamp + 50_000_000;
+            let grid = Grid::every(0, period, parse_margin(""));
+            let (slot, moved) = slots.next(now, now, stamp, grid);
+            if i > 600 {
+                assert!(!moved, "picture {i}");
+                assert!(now - slot < 2_300_000, "picture {i}: {} late", now - slot);
+                uneven += i32::from(slot - last.unwrap_or(slot) != 2 * period);
+            }
+            last = Some(slot);
+        }
+        // Five minutes: a refresh every minute and a half.
+        assert!(uneven <= 5, "{uneven} uneven pictures");
     }
 
     #[test]
