@@ -19,6 +19,7 @@
 //! the SDL objects (`runtime::session_ext`).
 pub mod audio;
 mod boost;
+mod cipher;
 mod connect;
 mod late;
 pub mod pad_audio;
