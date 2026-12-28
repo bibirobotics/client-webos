@@ -22,6 +22,7 @@ use punktfunk_core::client::NativeClient;
 use punktfunk_core::quic::GRANT_MIC;
 
 use super::hidraw::Hidraw;
+use super::priority::default_this_thread;
 use super::{dl, gamepad};
 
 const ASOUND_LIB: &CStr = c"libasound.so.2";
@@ -340,6 +341,8 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("pad-mic".into())
         .spawn(move || {
+            // Its Opus work costs a tenth of a core on a C1, and it starts at a raised thread's priority.
+            default_this_thread();
             let Some(_claim) = Claim::wait(&stop) else { return };
             if let Some(playback) = &playback {
                 wait_for(playback, &stop);

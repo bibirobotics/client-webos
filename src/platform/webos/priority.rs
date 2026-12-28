@@ -28,8 +28,18 @@ fn wanted(comm: &str) -> bool {
 /// Puts the calling thread behind all the others. For work the picture must not wait for: a thread
 /// starts at the priority of the one that spawned it, which may be a raised one.
 pub fn lower_this_thread() {
+    set_this_thread(LOWEST);
+}
+
+/// Puts the calling thread at the default priority: behind the picture, level with the TV's
+/// services. For live work that is not the picture, which would else keep its spawner's.
+pub fn default_this_thread() {
+    set_this_thread(0);
+}
+
+fn set_this_thread(nice: i32) {
     // SAFETY: no pointers; 0 is the calling thread.
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, LOWEST) } != 0 {
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } != 0 {
         tracing::warn!("thread priority: {}", std::io::Error::last_os_error());
     }
 }
