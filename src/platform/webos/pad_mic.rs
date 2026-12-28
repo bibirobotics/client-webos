@@ -9,7 +9,7 @@
 //! with their own `seq` would interleave into noise.
 //!
 //! No frame goes out unless the pad itself reports its mic live ([`Mute`]), the host grants the
-//! mic, and the app has focus.
+//! mic, and the app has focus. The pad's mic is muted when capture starts: its button opens it.
 
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -209,6 +209,8 @@ struct Mute {
     /// The pad's own state, from its latest report; `None` until one arrives.
     muted: Option<bool>,
     press: Option<Press>,
+    /// Whether a pad found live is to be muted, as if its button had been pressed.
+    mute_first: bool,
 }
 
 struct Press {
@@ -219,10 +221,19 @@ struct Press {
 }
 
 impl Mute {
+    /// A pad whose mic starts muted, whatever state it is found in.
+    fn muted_first() -> Self {
+        Self {
+            mute_first: true,
+            ..Self::default()
+        }
+    }
+
     fn observe(&mut self, state: &MuteState, now: Instant) {
-        if state.held && !self.button && self.muted.is_some() {
+        let first = self.muted.is_none();
+        if (first && self.mute_first) || (!first && state.held && !self.button) {
             self.press = Some(Press {
-                mute: !self.holds(),
+                mute: first || !self.holds(),
                 at: now,
                 asked: false,
             });
@@ -262,7 +273,7 @@ fn follow(node: &Hidraw, mute: &mut Mute) {
             Ok(None) => break,
             // The pad's state is unknown again, which holds the mic.
             Err(_) => {
-                *mute = Mute::default();
+                *mute = Mute::muted_first();
                 return;
             }
         }
@@ -388,7 +399,7 @@ fn capture(client: &NativeClient, stop: &AtomicBool, card: u32, node: &str, pad:
         source.name,
         source.channels
     );
-    let mut mute = Mute::default();
+    let mut mute = Mute::muted_first();
     let mut live = false;
     let mut buf = vec![0i16; FRAME_SAMPLES * source.channels];
     while !stop.load(Ordering::Relaxed) {
@@ -436,6 +447,31 @@ mod tests {
         assert!(mute.holds());
         mute.observe(&report(false, false), now);
         assert!(!mute.holds());
+    }
+
+    #[test]
+    fn a_pad_found_live_is_muted_until_its_button_is_pressed() {
+        let now = Instant::now();
+        let mut mute = Mute::muted_first();
+        mute.observe(&report(false, false), now);
+        assert!(mute.holds(), "silent from the first report on");
+        assert_eq!(mute.due(now + PRESS_SETTLE), Some(true));
+        mute.observe(&report(false, true), now + PRESS_SETTLE * 2);
+        assert!(mute.holds());
+        mute.observe(&report(true, true), now + PRESS_SETTLE * 3);
+        assert_eq!(mute.due(now + PRESS_SETTLE * 4), Some(false));
+        mute.observe(&report(false, false), now + PRESS_SETTLE * 5);
+        assert!(!mute.holds());
+        assert_eq!(mute.due(now + PRESS_SETTLE * 9), None, "muted at the start only");
+    }
+
+    #[test]
+    fn a_pad_found_muted_is_left_alone() {
+        let now = Instant::now();
+        let mut mute = Mute::muted_first();
+        mute.observe(&report(false, true), now);
+        assert_eq!(mute.due(now + PRESS_SETTLE), None);
+        assert!(mute.holds());
     }
 
     #[test]
