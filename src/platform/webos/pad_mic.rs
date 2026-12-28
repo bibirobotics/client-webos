@@ -9,7 +9,10 @@
 //! with their own `seq` would interleave into noise.
 //!
 //! No frame goes out unless the pad itself reports its mic live ([`Mute`]), the host grants the
-//! mic, and the app has focus. The pad's mic is muted when capture starts: its button opens it.
+//! mic, and the app has focus. The pad's mic starts muted: its button opens it.
+//!
+//! The card's capture stream is open only while frames go out. An open one costs isochronous USB
+//! traffic even when muted, which on a C1 can stall an Ethernet adapter on the same hub.
 
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +61,10 @@ const POWER_SAVE_MIC_MUTE: u8 = 0x10;
 
 /// The longest the capture side waits for the playback side's open — see [`spawn`].
 const PLAYBACK_WAIT: Duration = Duration::from_secs(1);
+
+/// How often the pad's mute state is read while its capture stream is closed. A 1 kHz pad queues
+/// 10 reports in that time, of the 64 hidraw holds.
+const CLOSED_POLL: Duration = Duration::from_millis(10);
 
 /// Whether a pad already feeds the uplink this session.
 static TAKEN: AtomicBool = AtomicBool::new(false);
@@ -335,7 +342,7 @@ impl Drop for Claim {
 
 /// Starts capturing pad `pad`'s microphone on `card` onto the session's mic uplink, its mute
 /// state read off the hidraw node at `node`. `focused` says whether the app is in front. A card
-/// that refuses capture is logged by the thread and ends it.
+/// that refuses capture when the mic opens is logged by the thread and ends it.
 ///
 /// `playback` is raised once the card's playback side has tried its open. Capture waits for it
 /// (at most [`PLAYBACK_WAIT`]): a capture stream opened first can leave the card refusing the
@@ -376,13 +383,6 @@ fn capture(client: &NativeClient, stop: &AtomicBool, card: u32, node: &str, pad:
         tracing::info!("pad {pad}: microphone off, the pad's mute state cannot be read");
         return;
     };
-    let source = match PadSource::open(card) {
-        Ok(source) => source,
-        Err(e) => {
-            tracing::info!("pad {pad}: no microphone on the pad's card ({e:#})");
-            return;
-        }
-    };
     let mut mic = match MicEncoder::new(false) {
         Ok(mic) => mic,
         Err(e) => {
@@ -394,34 +394,50 @@ fn capture(client: &NativeClient, stop: &AtomicBool, card: u32, node: &str, pad:
     if let Err(e) = mic.encoder_mut().set_complexity(3) {
         tracing::debug!("pad {pad}: mic complexity not applied: {e}");
     }
-    tracing::info!(
-        "pad {pad}: microphone captured from the pad's card ({}, {} ch)",
-        source.name,
-        source.channels
-    );
+    tracing::info!("pad {pad}: microphone ready, closed until its button opens it");
     let mut mute = Mute::muted_first();
-    let mut live = false;
-    let mut buf = vec![0i16; FRAME_SAMPLES * source.channels];
+    let mut source: Option<PadSource> = None;
+    let mut buf: Vec<i16> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        let frames = match source.read(&mut buf) {
-            Ok(frames) => frames,
-            Err(e) => {
+        let frames = match source.as_ref().map(|source| source.read(&mut buf)) {
+            Some(Ok(frames)) => frames,
+            Some(Err(e)) => {
                 tracing::warn!("pad {pad}: microphone stopped: {e:#}");
                 break;
+            }
+            None => {
+                std::thread::sleep(CLOSED_POLL);
+                0
             }
         };
         // After the read, which blocks: the frame goes by the newest state.
         follow(&node, &mut mute);
         let send = !mute.holds() && focused() && client.access_grants() & GRANT_MIC != 0;
-        if send != live {
-            live = send;
-            tracing::info!("pad {pad}: microphone {}", if live { "live" } else { "silent" });
-        }
-        if frames == 0 {
+        if !send {
+            if source.take().is_some() {
+                tracing::info!("pad {pad}: microphone silent, capture closed");
+            }
             continue;
         }
-        mic.push(to_mono(&buf[..frames * source.channels], source.channels));
-        mic.drain(!live, |seq, pts, packet| {
+        let Some(open) = &source else {
+            let opened = match PadSource::open(card) {
+                Ok(opened) => opened,
+                Err(e) => {
+                    tracing::warn!("pad {pad}: no microphone on the pad's card ({e:#})");
+                    break;
+                }
+            };
+            tracing::info!(
+                "pad {pad}: microphone live, captured from the pad's card ({}, {} ch)",
+                opened.name,
+                opened.channels
+            );
+            buf.resize(FRAME_SAMPLES * opened.channels, 0);
+            source = Some(opened);
+            continue;
+        };
+        mic.push(to_mono(&buf[..frames * open.channels], open.channels));
+        mic.drain(false, |seq, pts, packet| {
             let _ = client.send_mic(seq, pts, packet.to_vec());
         });
     }
