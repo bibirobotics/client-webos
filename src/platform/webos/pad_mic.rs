@@ -21,9 +21,9 @@ use punktfunk_core::audio::mic::{MicEncoder, FRAME_SAMPLES};
 use punktfunk_core::client::NativeClient;
 use punktfunk_core::quic::GRANT_MIC;
 
+use super::dl;
 use super::hidraw::Hidraw;
 use super::priority::default_this_thread;
-use super::{dl, gamepad};
 
 const ASOUND_LIB: &CStr = c"libasound.so.2";
 
@@ -361,7 +361,7 @@ fn wait_for(flag: &AtomicBool, stop: &AtomicBool) {
 }
 
 fn capture(client: &NativeClient, stop: &AtomicBool, card: u32, node: &str, pad: u8, focused: fn() -> bool) {
-    let Some(node) = Hidraw::open_wired(node, gamepad::DUALSENSE) else {
+    let Some(node) = Hidraw::open_wired(node) else {
         tracing::info!("pad {pad}: microphone off, the pad's mute state cannot be read");
         return;
     };
