@@ -13,6 +13,7 @@ use punktfunk_core::PunktfunkError;
 
 use crate::platform::webos::device::{self, NdlGeneration};
 use crate::platform::webos::ndl;
+use crate::platform::webos::video_open::{self, Opening};
 use crate::services::join::{join_with_timeout, SHUTDOWN_JOIN_TIMEOUT};
 use crate::session::audio::AudioStage;
 use crate::session::boost::Boost;
@@ -64,11 +65,80 @@ impl Tick {
 /// Spacing of the keyframe asks while a reload waits for one.
 const RELOAD_ASK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long after a load's first pictures the TV has logged how it opened. It takes 0.1 s.
+const OPENING_SETTLE: Duration = Duration::from_millis(500);
+/// Reloads spent on early openings within [`REOPEN_SPAN`]: past them the picture stays as it is
+/// rather than be cut again.
+const REOPENS: u32 = 3;
+const REOPEN_SPAN: Duration = Duration::from_secs(30);
+
+/// Counts reloads across loads: when the last one was, and how many led to it.
+struct Reopens(Option<(Instant, u32)>);
+
+impl Reopens {
+    /// Whether one more is allowed at `now`; it counts if so.
+    fn allow(&mut self, now: Instant) -> bool {
+        let spent = match self.0 {
+            Some((last, spent)) if now.saturating_duration_since(last) < REOPEN_SPAN => spent,
+            _ => 0,
+        };
+        if spent >= REOPENS {
+            return false;
+        }
+        self.0 = Some((now, spent + 1));
+        true
+    }
+}
+
+static REOPENED: Mutex<Reopens> = Mutex::new(Reopens(None));
+
+/// Looks once, off the video thread, at how the TV opened this load ([`video_open`]).
+#[derive(Default)]
+struct OpeningCheck {
+    since: Option<Instant>,
+    looked: bool,
+    /// Set by the look when this load is to be done again.
+    reopen: Arc<AtomicBool>,
+}
+
+impl OpeningCheck {
+    /// Called for each picture; `true` once the load is known to need another.
+    fn reopen(&mut self) -> bool {
+        if self.looked {
+            return self.reopen.load(Ordering::Relaxed);
+        }
+        if self.since.get_or_insert_with(Instant::now).elapsed() < OPENING_SETTLE {
+            return false;
+        }
+        self.looked = true;
+        let reopen = self.reopen.clone();
+        let look = move || match video_open::last_opening() {
+            Some(Opening::Early) => {
+                let again = REOPENED
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .allow(Instant::now());
+                tracing::warn!(again, "the TV opened its video output before its decoder");
+                reopen.store(again, Ordering::Relaxed);
+            }
+            opening => tracing::info!(?opening, "TV video output"),
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("punktfunk-webos-opening".into())
+            .spawn(look)
+        {
+            tracing::warn!("spawn opening check: {e}");
+        }
+        false
+    }
+}
+
 /// What only a load can set, as this one has it: a change mid-stream reloads the decoder.
 ///
 /// - NDL's drop threshold: black-frame insertion needs its own (`ndl::drop_threshold`).
 /// - The stream's rate: a v2 decoder loaded on a 60 Hz stream and then fed 120 Hz stutters on a C1
 ///   until it is loaded again, though the TV reports 120 Hz either way.
+/// - The TV's own output, which now and then opens wrong for a rate above 60 ([`OpeningCheck`]).
 pub(super) struct Threshold {
     black_frames: bool,
     loaded: Option<i32>,
@@ -79,6 +149,8 @@ pub(super) struct Threshold {
     stale: bool,
     /// When a keyframe was last asked for, while the load is the wrong one.
     asked: Option<Instant>,
+    /// Only where a wrong opening shows and a reload can mend it.
+    opening: Option<OpeningCheck>,
 }
 
 impl Threshold {
@@ -93,6 +165,7 @@ impl Threshold {
             loaded_hz: hz,
             stale: false,
             asked: None,
+            opening: (hz > 60 && Self::reloads(client)).then(OpeningCheck::default),
         }
     }
 
@@ -125,7 +198,8 @@ impl Threshold {
             self.asked = None;
             self.stale = wanted != self.loaded || (hz != self.loaded_hz && Self::reloads(client));
         }
-        if !self.stale {
+        let reopen = self.opening.as_mut().is_some_and(OpeningCheck::reopen);
+        if !self.stale && !reopen {
             return false;
         }
         if frame.part.is_none_or(|part| part.first) && opens_on_idr(&frame.data) {
@@ -240,7 +314,9 @@ impl VideoPump {
                     break;
                 }
                 Ok(frame) if self.threshold.reload_on(&self.client, &frame) => {
-                    tracing::info!("video pump ending: another drop threshold or stream rate than the load's");
+                    tracing::info!(
+                        "video pump ending: another drop threshold or stream rate than the load's, or an early opening"
+                    );
                     *self.reformat.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
                     break;
                 }
@@ -688,4 +764,21 @@ struct WindowFigures {
     held: Duration,
     min_slack_us: Option<i32>,
     cadence: CadenceTrace,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Reopens, REOPENS, REOPEN_SPAN};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn reopening_stops_and_is_allowed_again_later() {
+        let (mut reopens, start) = (Reopens(None), Instant::now());
+        for n in 0..REOPENS {
+            assert!(reopens.allow(start + Duration::from_secs(n.into())));
+        }
+        let last = start + Duration::from_secs((REOPENS - 1).into());
+        assert!(!reopens.allow(last + Duration::from_secs(1)));
+        assert!(reopens.allow(last + REOPEN_SPAN));
+    }
 }

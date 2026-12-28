@@ -22,6 +22,7 @@ pub mod priority;
 pub(crate) mod proc_input;
 pub mod sdl_webos;
 pub mod usb_audio;
+pub mod video_open;
 
 use std::time::{Duration, Instant};
 
