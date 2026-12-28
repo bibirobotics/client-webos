@@ -18,6 +18,7 @@ use super::{arm_load, ffi, lock_ffi, mark_frame_fed_logged, LOAD_COMPLETED};
 pub mod dump;
 mod load;
 mod plane;
+mod shape;
 
 pub use load::drop_threshold;
 pub use plane::OPUS_51_LAYOUT;
@@ -127,6 +128,10 @@ pub struct NdlVideo {
     applied_hdr: Mutex<Option<ffi::HdrInfo>>,
     /// Loaded as `NDL_VIDEO_TYPE_AV1`, which holds each frame to its stamp (HEVC ignores it).
     av1: bool,
+    /// Whether each picture ends with a delimiter — see [`shape`].
+    delimit: bool,
+    /// The picture as [`shape`] hands it to the player. Taken under the FFI lock.
+    shaped: Mutex<Vec<u8>>,
 }
 
 impl NdlVideo {
@@ -143,7 +148,8 @@ impl NdlVideo {
         let pts_ms = (pts_ns / 1_000_000) as i64;
         let first_frame = {
             let _ffi = lock_ffi();
-            let fed = self.fns.video_play(au, pts_ms);
+            let mut shaped = self.shaped.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let fed = self.fns.video_play(shape::shape(self.delimit, au, &mut shaped), pts_ms);
             // The clock is read only on a refusal: this runs under the FFI lock every frame.
             match &fed {
                 Ok(()) => self.refused.clear(),

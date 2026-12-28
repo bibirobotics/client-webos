@@ -181,6 +181,8 @@ impl NdlVideo {
             pending_hdr: Mutex::new(None),
             applied_hdr: Mutex::new(None),
             av1: video.kind == NdlCodec::Av1.ndl_type(),
+            delimit: super::shape::wanted(video.kind == NdlCodec::H265.ndl_type()),
+            shaped: Mutex::new(Vec::new()),
         })
     }
 
