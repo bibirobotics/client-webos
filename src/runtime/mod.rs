@@ -337,6 +337,7 @@ pub fn run() -> Result<()> {
     // telemetry listener fast enough.
     let app_dir = store::app_dir();
     let _guard = crate::logger::init_subscriber(&app_dir).context("init logger")?;
+    crate::warm_fec();
     tracing::info!("punktfunk-webos starting");
     disable_core_dumps(&app_dir);
     // Logged before anything else can fail: a report from a model neither developer

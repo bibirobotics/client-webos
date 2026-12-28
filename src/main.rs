@@ -75,3 +75,36 @@ fn main() -> anyhow::Result<()> {
     set_wired_env();
     runtime::run()
 }
+
+/// Repairs one made-up lost packet, on its own thread. The repair library builds its tables (8 MiB)
+/// at the first loss it repairs, which would be on the receive thread: about 0.1 s without a
+/// picture in the middle of a stream.
+fn warm_fec() {
+    let spawned = std::thread::Builder::new().name("fec-warm".into()).spawn(|| {
+        let started = std::time::Instant::now();
+        match repair_one() {
+            Ok(_) => tracing::info!("loss repair ready in {}ms", started.elapsed().as_millis()),
+            Err(e) => tracing::warn!("loss repair warm-up failed: {e}"),
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("loss repair warm-up not started: {e}");
+    }
+}
+
+/// Two shards of data and one of parity, the first lost and rebuilt.
+fn repair_one() -> Result<Vec<Vec<u8>>, punktfunk_core::fec::FecError> {
+    let coder = punktfunk_core::fec::coder_for(punktfunk_core::FecScheme::Gf16);
+    let data = [vec![1u8; 64], vec![2u8; 64]];
+    let parity = coder.encode(&[&data[0], &data[1]], 1)?;
+    let mut received = [None, Some(data[1].clone()), parity.into_iter().next()];
+    coder.reconstruct(2, 1, &mut received)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_warm_up_repairs_a_lost_shard() {
+        assert_eq!(super::repair_one().unwrap(), vec![vec![1u8; 64], vec![2u8; 64]]);
+    }
+}

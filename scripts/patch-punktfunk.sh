@@ -7,7 +7,10 @@
 # - only the automatic bitrate can move mid-stream: here a set one can too
 #   (patches/punktfunk-request-bitrate.patch, for src/session/boost.rs);
 # - the Refresh row has no 120 Hz stream for a game held at 60: here it does
-#   (patches/punktfunk-refresh-120-60.patch, for `stream_mode` in src/runtime/mod.rs).
+#   (patches/punktfunk-refresh-120-60.patch, for `stream_mode` in src/runtime/mod.rs);
+# - an early loss ask leaves out the frames lost whole before it, and the host then builds its
+#   anchor on one of them: here it starts at the first missing frame, as in upstream's 95d9afe66
+#   (patches/punktfunk-early-loss-ask.patch).
 #
 # Cargo does not notice an edited checkout: the workflow's cache key hashes this file and the
 # patches, so a change never meets an old build. Fails when a change no longer fits, so that a moved

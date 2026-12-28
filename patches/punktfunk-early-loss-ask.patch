@@ -1,0 +1,36 @@
+--- a/crates/core/punktfunk-core/src/client/recovery.rs
++++ b/crates/core/punktfunk-core/src/client/recovery.rs
+@@ -102,18 +102,27 @@
+ 
+     /// The pump saw `frame_index`'s last shard arrive short of what its parity can
+     /// rebuild. Asks now, a frame interval before the next frame shows the gap, so the
+-    /// host's next encode is the anchor. A frame the decoder already passed, or one
+-    /// asked for before, asks nothing new.
++    /// host's next encode is the anchor. The host builds that anchor on the frame before
++    /// the ask, so the ask starts at the first frame the decoder has not taken: a frame
++    /// lost whole shows no tail. A frame the decoder already passed, or one asked for
++    /// before, asks nothing new.
+     pub(crate) fn tail_short(&mut self, frame_index: u32, now: Instant) -> RecoveryAsk {
+         let passed = self
+             .next_expected
+             .is_some_and(|exp| ahead_of(exp, frame_index));
+         if !passed && !self.asked.contains(&frame_index) {
+-            if self.asked.len() == ASKED_TAILS {
+-                self.asked.pop_front();
++            let exp = self.next_expected.unwrap_or(frame_index);
++            let (first, _) = self
++                .unasked(exp, frame_index)
++                .unwrap_or((frame_index, frame_index));
++            let back = frame_index.wrapping_sub(first).min(ASKED_TAILS as u32 - 1);
++            for frame in (0..=back).rev().map(|b| frame_index.wrapping_sub(b)) {
++                if self.asked.len() == ASKED_TAILS {
++                    self.asked.pop_front();
++                }
++                self.asked.push_back(frame);
+             }
+-            self.asked.push_back(frame_index);
+-            self.widen((frame_index, frame_index));
++            self.widen((first, frame_index));
+         }
+         self.flush(now)
+     }
