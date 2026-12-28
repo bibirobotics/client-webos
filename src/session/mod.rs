@@ -20,6 +20,7 @@
 pub mod audio;
 mod boost;
 mod connect;
+mod late;
 pub mod pad_audio;
 mod pipeline;
 pub mod probe;

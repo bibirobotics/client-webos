@@ -16,6 +16,7 @@ use crate::platform::webos::ndl;
 use crate::services::join::{join_with_timeout, SHUTDOWN_JOIN_TIMEOUT};
 use crate::session::audio::AudioStage;
 use crate::session::boost::Boost;
+use crate::session::late::{Arrival, LateLog};
 use crate::session::stage::{alternates_at, opens_on_idr, SinkResult, VideoStage, WireFrame};
 use crate::session::timeline::{CadenceTrace, Deltas};
 use crate::session::StreamStats;
@@ -164,6 +165,7 @@ struct VideoPump {
     stream_hz: u32,
     /// The AU core refused last: its later pieces are dropped with its head.
     refused: Option<u32>,
+    late: LateLog,
     heartbeat: Tick,
     video_log: Tick,
     /// Session totals as of the last heartbeat, so the line can report this window's change.
@@ -201,6 +203,7 @@ impl VideoPump {
             threshold,
             boost: Boost::default(),
             refused: None,
+            late: LateLog::default(),
             heartbeat: Tick::new(HEARTBEAT),
             video_log: Tick::new(VIDEO_LOG_INTERVAL),
             // Read at the start: the first window covers the pump's own run, not every drop
@@ -263,7 +266,9 @@ impl VideoPump {
             self.forward_hdr_meta();
             // The connector matches each 0xCF timing to its frame for the overlay. Drained here
             // so the bounded plane never fills.
-            while self.client.next_host_timing(Duration::ZERO).is_ok() {}
+            while let Ok(timing) = self.client.next_host_timing(Duration::ZERO) {
+                self.late.timed(timing, self.client.clock_offset_now_ns());
+            }
         }
         // This decoder reports no more: a freeze left up would ask for a keyframe every half
         // second through the reload.
@@ -276,6 +281,14 @@ impl VideoPump {
     }
 
     fn on_frame(&mut self, frame: &punktfunk_core::session::Frame) {
+        if frame.part.is_none_or(|part| part.last) {
+            self.late.arrived(Arrival {
+                index: frame.frame_index,
+                pts_ns: frame.pts_ns,
+                received_ns: frame.received_ns,
+                taken_ns: realtime_ns(),
+            });
+        }
         // Core hears of each AU once, on its head: slice-progressive pieces repeat the index.
         // It asks the host to repair a gap, and refuses an AU that arrives behind a newer one:
         // NDL would apply its reference set after the newer picture's and evict that picture.
