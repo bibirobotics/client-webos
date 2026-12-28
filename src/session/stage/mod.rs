@@ -96,6 +96,8 @@ pub struct SinkConfig {
     pub hevc: bool,
 }
 
+/// A picture fed this long after its slot is worth a line in the log.
+const LATE_FEED: Duration = Duration::from_micros(1500);
 /// Sampling cadence for the backlog diagnostic: one FFI call each.
 const BACKLOG_SAMPLE: Duration = Duration::from_millis(500);
 
@@ -372,6 +374,7 @@ impl VideoStage {
     /// Holds the picture stamped `pts_ns` until its slot on the refresh grid, when the lock runs. A
     /// filler due a refresh before that slot is fed on the way: the picture came early for it.
     fn wait_for_slot(&mut self, pts_ns: u64, received_ns: u64) {
+        let taken = Instant::now();
         let release = self.vsync.schedule(pts_ns, received_ns);
         self.slot = release.map(|release| release.slot);
         // 0 is "off" to the overlay.
@@ -388,6 +391,18 @@ impl VideoStage {
             self.feed_filler();
         }
         sleep_until(release.feed);
+        // Where a picture the network brought on time is lost: behind its slot already when taken up,
+        // or this thread woken late.
+        let behind = taken.saturating_duration_since(release.feed);
+        let overslept = release.feed.max(taken).elapsed();
+        if release.moved || behind > LATE_FEED || overslept > LATE_FEED {
+            tracing::debug!(
+                "late feed: taken {}us behind its slot, woken {}us late, next slot={}",
+                behind.as_micros(),
+                overslept.as_micros(),
+                release.moved,
+            );
+        }
     }
 
     /// When a filler picture is due (bench black-frame insertion), for the pump's wait.

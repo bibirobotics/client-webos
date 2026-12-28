@@ -55,9 +55,24 @@ pub(super) struct LateLog {
     /// With the clock offset each came at.
     timings: VecDeque<(HostTiming, i64)>,
     usual: Option<Trip>,
+    /// Trips measured since the last line, and the longest of them over the usual.
+    measured: u32,
+    worst: i64,
 }
 
 impl LateLog {
+    /// What was measured since the last call: a quiet log must not pass for an even stream.
+    pub(super) fn take_line(&mut self) -> String {
+        let usual = self.usual.unwrap_or_default();
+        let line = format!(
+            "{} measured, usual host={} network={} app={}us, worst {:+}us",
+            self.measured, usual.host, usual.network, usual.app, self.worst,
+        );
+        self.measured = 0;
+        self.worst = 0;
+        line
+    }
+
     pub(super) fn arrived(&mut self, picture: Arrival) {
         let timing = self.timings.iter().position(|(t, _)| t.pts_ns == picture.pts_ns);
         if let Some((timing, offset_ns)) = timing.and_then(|at| self.timings.drain(..=at).next_back()) {
@@ -112,6 +127,8 @@ impl LateLog {
         usual.host += limit(over.host);
         usual.network += limit(over.network);
         usual.app += limit(over.app);
+        self.measured += 1;
+        self.worst = self.worst.max(over.total());
         (over.total() > LATE_US).then_some(over)
     }
 }
@@ -144,6 +161,9 @@ mod tests {
         let over = log.judge(slow).unwrap();
         assert_eq!((over.host, over.network, over.app), (0, 4_000, 0));
         assert_eq!(log.judge(USUAL), None);
+        assert_eq!((log.measured, log.worst), (102, 4_000));
+        log.take_line();
+        assert_eq!((log.measured, log.worst), (0, 0));
     }
 
     #[test]

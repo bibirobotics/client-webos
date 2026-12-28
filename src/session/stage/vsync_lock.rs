@@ -170,6 +170,8 @@ pub fn alternates_at(hz: u32) -> bool {
 pub(super) struct Release {
     pub(super) feed: Instant,
     pub(super) slot: Instant,
+    /// Not its own slot but a later one: it came too late, or behind a queue.
+    pub(super) moved: bool,
 }
 
 pub(super) struct VsyncLock {
@@ -242,6 +244,7 @@ impl VsyncLock {
         Some(Release {
             feed: shifted(at, slot - lead - now)?,
             slot: shifted(at, slot - now)?,
+            moved,
         })
     }
 

@@ -486,6 +486,7 @@ impl VideoPump {
                     .min_stamp_slack_us
                     .map_or_else(|| "n/a".to_string(), |us| format!("{:.1}ms", f64::from(us) / 1000.0)),
             );
+            tracing::debug!("trips[{:.1}s]: {}", window.as_secs_f32(), self.late.take_line());
             // Plan §4 step 1's baseline, in one line: the cadence the mapping was handed, what it
             // produced, and what NDL received. `src` irregular with `out` matching it is the source;
             // `out` irregular where `src` is clean is ours. Events are apart from the deltas because
