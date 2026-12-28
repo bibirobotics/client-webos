@@ -2,6 +2,7 @@
 //! result to `pipeline`, which builds everything that decodes it.
 
 use std::fmt::Write as _;
+use std::net::ToSocketAddrs as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -288,6 +289,37 @@ fn stream_bitrate_kbps(set: u32, hz: u32) -> u32 {
     u32::try_from(u64::from(set) * u64::from(hz) / u64::from(FULL_RATE_HZ)).unwrap_or(set)
 }
 
+/// The most to ask for at the full rate through a network adapter on USB 2.0. On a C1 with an
+/// AX88179B, 220 and 225 Mbps lost no picture; 250 stalled 25 to 39 times a minute and lost some.
+const USB2_FULL_RATE_KBPS: u32 = 220_000;
+
+/// [`stream_bitrate_kbps`], held at [`USB2_FULL_RATE_KBPS`] where `usb2` says the way to the host
+/// is such an adapter. Only for a stream meant to run at the full rate: a game held at 60
+/// (`held`) puts half the bitrate on the wire. A slow game on a stream held here still gets its
+/// bits back, from [`super::boost`]. `usb2` is asked only when the answer matters.
+fn dial_bitrate_kbps(set: u32, hz: u32, held: bool, usb2: impl FnOnce() -> bool) -> u32 {
+    let kbps = stream_bitrate_kbps(set, hz);
+    if hz < FULL_RATE_HZ || held || kbps <= USB2_FULL_RATE_KBPS || !usb2() {
+        return kbps;
+    }
+    tracing::info!("bitrate: {USB2_FULL_RATE_KBPS} kbps, not {kbps}: the network adapter is on USB 2.0");
+    USB2_FULL_RATE_KBPS
+}
+
+/// Whether the stream reaches `host` through a network adapter on USB 2.0, by the route or over a
+/// cable the route passes over. Core reports such an adapter under a gigabit, whatever its link.
+fn over_usb2_adapter(host: &str, port: u16) -> bool {
+    use punktfunk_core::transport::{ifinfo, IFACE_KIND_ETHERNET};
+    let Some(to) = (host, port).to_socket_addrs().ok().and_then(|mut found| found.next()) else {
+        return false;
+    };
+    let link = match ifinfo::wired_toward(to.ip()) {
+        Some(wire) => ifinfo::link_facts(wire.addr.into()),
+        None => ifinfo::local_link_facts(Some(to.ip())),
+    };
+    link.kind == IFACE_KIND_ETHERNET && (1..1_000).contains(&link.mbps)
+}
+
 /// Runs the handshake. Everything wire-facing has already been clamped by [`Negotiated::clamp`].
 fn dial(params: &ConnectParams, negotiated: &Negotiated) -> Result<NativeClient> {
     let mode = Mode {
@@ -299,7 +331,12 @@ fn dial(params: &ConnectParams, negotiated: &Negotiated) -> Result<NativeClient>
         // Session-default pad kind; this client drives one pad (index 0), so it equals a
         // per-pad arrival and also reaches hosts without `HOST_CAP_GAMEPAD_STATE`.
         gamepad: params.gamepad_type.to_core(),
-        bitrate_kbps: stream_bitrate_kbps(params.bitrate_kbps, params.mode.refresh_hz),
+        bitrate_kbps: dial_bitrate_kbps(
+            params.bitrate_kbps,
+            params.mode.refresh_hz,
+            params.start_hz.is_some(),
+            || over_usb2_adapter(&params.host, params.port),
+        ),
         video_caps: negotiated.video_caps,
         // Requested only: `AudioPlayer::new` is built from the RESOLVED `client.audio_channels`.
         audio_channels: negotiated.audio_channels,
@@ -430,6 +467,26 @@ mod tests {
         assert_eq!(stream_bitrate_kbps(250_000, 144), 250_000);
         assert_eq!(stream_bitrate_kbps(0, 60), 0, "Automatic");
         assert_eq!(stream_bitrate_kbps(250_000, 0), 250_000, "unknown rate");
+    }
+
+    #[test]
+    fn only_a_full_rate_stream_over_usb2_is_held() {
+        let unasked = || -> bool { panic!("the link does not matter here") };
+        assert_eq!(dial_bitrate_kbps(250_000, 120, false, || true), 220_000);
+        assert_eq!(dial_bitrate_kbps(250_000, 120, false, || false), 250_000);
+        assert_eq!(
+            dial_bitrate_kbps(250_000, 120, true, unasked),
+            250_000,
+            "a game held at 60"
+        );
+        assert_eq!(dial_bitrate_kbps(250_000, 60, false, unasked), 125_000);
+        assert_eq!(
+            dial_bitrate_kbps(500_000, 60, false, unasked),
+            250_000,
+            "a 60 Hz stream"
+        );
+        assert_eq!(dial_bitrate_kbps(200_000, 120, false, unasked), 200_000, "never raised");
+        assert_eq!(dial_bitrate_kbps(0, 120, false, unasked), 0, "Automatic");
     }
 
     #[test]
