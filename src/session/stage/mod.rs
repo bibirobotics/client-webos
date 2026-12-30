@@ -25,6 +25,7 @@ mod poc_bridge;
 mod recovery;
 mod timing;
 mod vsync_lock;
+mod weight_hold;
 
 pub use black_frame::BLACK_FRAMES;
 pub use poc_bridge::opens_on_idr;
@@ -334,7 +335,7 @@ impl VideoStage {
     pub fn submit(&mut self, frame: &WireFrame<'_>) -> SinkResult {
         // Bench: a picture that opens an AU waits for its slot — see `vsync_lock`.
         if self.au_base_ns.is_none() {
-            self.wait_for_slot(frame.pts_ns, frame.received_ns);
+            self.wait_for_slot(frame.pts_ns, frame.received_ns, frame.data.len());
         }
         let PartStep::Feed { partial, lost_parts } = self.parts.step(frame, self.caps.partial_au) else {
             self.abandon_open_au();
@@ -371,11 +372,12 @@ impl VideoStage {
         self.au_base_ns = None;
     }
 
-    /// Holds the picture stamped `pts_ns` until its slot on the refresh grid, when the lock runs. A
-    /// filler due a refresh before that slot is fed on the way: the picture came early for it.
-    fn wait_for_slot(&mut self, pts_ns: u64, received_ns: u64) {
+    /// Holds the picture of `bytes` stamped `pts_ns` until its slot on the refresh grid, when the
+    /// lock runs. A filler due a refresh before that slot is fed on the way: the picture came early
+    /// for it.
+    fn wait_for_slot(&mut self, pts_ns: u64, received_ns: u64, bytes: usize) {
         let taken = Instant::now();
-        let release = self.vsync.schedule(pts_ns, received_ns);
+        let release = self.vsync.schedule(pts_ns, received_ns, bytes);
         self.slot = release.map(|release| release.slot);
         // 0 is "off" to the overlay.
         let hold_us = self.vsync.hold_us().map_or(0, |us| us.max(1));

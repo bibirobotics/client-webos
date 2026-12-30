@@ -29,6 +29,8 @@
 //!   after the graphics vsync, then, if wanted, the one under black-frame insertion. `off`, alone or
 //!   before the numbers, or no file: off. It is read four times a second.
 //! - The pad chord Create/Back + L3 + LB turns it on and off, and rewrites the file.
+//! - A light picture of a 60 fps game waits past its slot, to be shown as late as a heavy one
+//!   ([`super::weight_hold`]).
 //! - A panel that stays off its nominal rate is told to the user, lock or no lock ([`RateWatch`]):
 //!   the stream cannot fit it, and a restart of the TV has brought it back.
 //! - Black-frame insertion needs the grid, so the lock runs with it whatever the file says. Pictures
@@ -40,6 +42,7 @@ use std::sync::{Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::black_frame;
+use super::weight_hold::{self, WeightHold};
 use crate::session::boost;
 
 const FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_phase";
@@ -180,6 +183,7 @@ pub(super) struct VsyncLock {
     running: bool,
     /// Whether the slots are every other refresh.
     lit: bool,
+    weight: WeightHold,
 }
 
 impl VsyncLock {
@@ -188,6 +192,7 @@ impl VsyncLock {
             slots: Slots::default(),
             running: false,
             lit: false,
+            weight: WeightHold::default(),
         };
         lock.set_refresh(refresh);
         NEW_STREAM.store(true, Ordering::Relaxed);
@@ -210,10 +215,10 @@ impl VsyncLock {
         }
     }
 
-    /// When to feed the picture stamped `pts_ns` that the network delivered at `received_ns` (Unix
-    /// ns, 0 if unknown), when on. In the past for a picture that is late for its slot but still
-    /// makes the refresh.
-    pub(super) fn schedule(&mut self, pts_ns: u64, received_ns: u64) -> Option<Release> {
+    /// When to feed the picture of `bytes` stamped `pts_ns` that the network delivered at
+    /// `received_ns` (Unix ns, 0 if unknown), when on. In the past for a picture that is late for its
+    /// slot but still makes the refresh.
+    pub(super) fn schedule(&mut self, pts_ns: u64, received_ns: u64, bytes: usize) -> Option<Release> {
         PICTURE_NS.store(monotonic_ns(), Ordering::Relaxed);
         let anchor = ANCHOR_NS.load(Ordering::Relaxed);
         let running = wanted() && anchor > 0;
@@ -222,6 +227,7 @@ impl VsyncLock {
             self.running = running;
             self.lit = lit;
             self.slots = Slots::default();
+            self.weight = WeightHold::default();
             tracing::info!(
                 target_us = target_us(lit),
                 "vsync lock: running={running} every_other={lit}"
@@ -241,8 +247,13 @@ impl VsyncLock {
         let arrived = now - queued_ns(received_ns);
         let (slot, moved) = self.slots.next(now, arrived, i64::try_from(pts_ns).ok()?, grid);
         let lead = if lit && moved { period * LIT_LEAD / 100 } else { 0 };
+        let wait = if !lit && period < LIT_INTERVAL_NS && self.slots.spaced(period) {
+            self.weight.delay_ns(bytes, target_us(lit))
+        } else {
+            0
+        };
         Some(Release {
-            feed: shifted(at, slot - lead - now)?,
+            feed: shifted(at, slot - lead + wait - now)?,
             slot: shifted(at, slot - now)?,
             moved,
         })
@@ -348,6 +359,11 @@ struct Slots {
 }
 
 impl Slots {
+    /// Whether pictures leave free steps between them.
+    fn spaced(&self, step: i64) -> bool {
+        self.spacing_ns * 100 >= step * SPACED
+    }
+
     /// The slot of the picture stamped `pts` that came at `arrived` and is taken up `now`, and
     /// whether it is a later one than its own, which it was too late for.
     fn next(&mut self, now: i64, arrived: i64, pts: i64, grid: Grid) -> (i64, bool) {
@@ -362,11 +378,7 @@ impl Slots {
             let spacing = (pts - stamp).clamp(0, 4 * period);
             self.spacing_ns += (spacing - self.spacing_ns) / (self.seen + 1);
         }
-        let margin = if self.spacing_ns * 100 >= period * SPACED {
-            grid.margin
-        } else {
-            0
-        };
+        let margin = if self.spaced(period) { grid.margin } else { 0 };
         let off = (arrived - pts) - self.transit_ns;
         self.away = if off > RESTART_NS { self.away + 1 } else { 0 };
         if self.seen == 0 || off < -EARLY * period || self.away >= RESTART_RUN {
@@ -413,7 +425,7 @@ impl Slots {
             slot += (late / step + 1) * step;
         }
         // A queue: one picture a refresh catches up without losing any, if refreshes are free.
-        if let Some(fed) = self.fed.filter(|_| self.spacing_ns * 100 >= step * SPACED) {
+        if let Some(fed) = self.fed.filter(|_| self.spaced(step)) {
             if slot < fed + step / 2 {
                 slot += (fed + step - slot + step / 2) / step * step;
                 moved = true;
@@ -500,6 +512,7 @@ fn read_forever() {
         if MARGIN_NS.swap(margin, Ordering::Relaxed) != margin {
             tracing::info!(margin_us = margin / 1000, "vsync lock: margin read");
         }
+        weight_hold::read_setting();
         let no_boost = std::path::Path::new(boost::OFF_FILE).exists();
         if boost::OFF.swap(no_boost, Ordering::Relaxed) != no_boost {
             tracing::info!(no_boost, "bitrate: boost setting read");
