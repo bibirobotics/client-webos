@@ -58,7 +58,8 @@ pub struct Connected {
     /// Where this session's audio actually ended up — the preference, resolved against what the
     /// load produced.
     pub audio_route: crate::services::store::AudioRoutePref,
-    /// The rate to move the stream to, when it was dialled at another ([`ConnectParams::start_hz`]).
+    /// The rate to move the stream to, when it was dialled at another ([`ConnectParams::start_hz`],
+    /// [`super::ahead`]).
     pub then_hz: Option<u32>,
 }
 
@@ -451,7 +452,10 @@ pub fn connect(params: &ConnectParams, attempt: &ConnectAttempt) -> Result<Conne
             excluded: 0,
         }),
         audio_route: route,
-        then_hz: params.start_hz.map(|_| params.mode.refresh_hz),
+        then_hz: match params.start_hz {
+            Some(_) => Some(params.mode.refresh_hz),
+            None => super::ahead::then_hz(params.mode.refresh_hz),
+        },
     })
 }
 

@@ -15,6 +15,7 @@ use crate::platform::webos::device::{self, NdlGeneration};
 use crate::platform::webos::ndl;
 use crate::platform::webos::video_open::{self, Opening};
 use crate::services::join::{join_with_timeout, SHUTDOWN_JOIN_TIMEOUT};
+use crate::session::ahead::plain_hz;
 use crate::session::audio::AudioStage;
 use crate::session::boost::Boost;
 use crate::session::late::{Arrival, LateLog};
@@ -157,7 +158,7 @@ impl Threshold {
     /// The one a load of the live format wants now.
     pub(super) fn wanted(client: &NativeClient) -> Self {
         let black_frames = Self::black_frames(client);
-        let hz = client.mode().refresh_hz;
+        let hz = plain_hz(client.mode().refresh_hz);
         Self {
             black_frames,
             loaded: ndl::drop_threshold(black_frames),
@@ -175,7 +176,7 @@ impl Threshold {
 
     /// Insertion writes H.265 only, and only v2 has a threshold.
     fn black_frames(client: &NativeClient) -> bool {
-        Self::reloads(client) && alternates_at(client.mode().refresh_hz)
+        Self::reloads(client) && alternates_at(plain_hz(client.mode().refresh_hz))
     }
 
     /// Whether a load of the live format can be told to end: on v2, at an H.265 keyframe, the only
@@ -189,7 +190,7 @@ impl Threshold {
     /// and a new load can start here. Asks for the keyframe it needs until then.
     fn reload_on(&mut self, client: &NativeClient, frame: &punktfunk_core::session::Frame) -> bool {
         let black_frames = Self::black_frames(client);
-        let hz = client.mode().refresh_hz;
+        let hz = plain_hz(client.mode().refresh_hz);
         if black_frames != self.black_frames || hz != self.hz {
             self.black_frames = black_frames;
             self.hz = hz;
@@ -264,7 +265,7 @@ impl VideoPump {
         // `slack +0.0 ms` for the two seconds it takes one to arrive.
         stats.pacing_min_slack_us.store(i32::MIN, Ordering::Relaxed);
         let hud = client.hud_shared();
-        let stream_hz = client.mode().refresh_hz;
+        let stream_hz = plain_hz(client.mode().refresh_hz);
         Self {
             stream_hz,
             client,
@@ -386,7 +387,7 @@ impl VideoPump {
             tracing::warn!("loss: {gap} frame(s) ahead of frame {}", frame.frame_index);
         }
         // Core points `mode()` at a delivered switch before that switch's first frame reaches us.
-        let hz = self.client.mode().refresh_hz;
+        let hz = plain_hz(self.client.mode().refresh_hz);
         if hz != self.stream_hz {
             self.stream_hz = hz;
             self.stage.set_stream_hz(hz, self.audio_rides_plane);

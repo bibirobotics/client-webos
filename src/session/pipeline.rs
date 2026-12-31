@@ -84,7 +84,10 @@ impl MediaPipeline {
         let route = resolve_route(params.audio_route, proven);
         // Set before plane threads start. Only for streams riding the plane: the prime carries no
         // sound to hold in sync.
-        let extra_lead_ms = super::timeline::smooth_cushion_ms(client.mode().refresh_hz, params.present_priority);
+        let extra_lead_ms = super::timeline::smooth_cushion_ms(
+            super::ahead::plain_hz(client.mode().refresh_hz),
+            params.present_priority,
+        );
         if route.on_ndl_plane() && extra_lead_ms > 0 {
             if let Some(p) = plane.as_ref() {
                 tracing::info!("audio plane holds {extra_lead_ms}ms extra to match the smoothness buffer");
@@ -291,7 +294,7 @@ fn spawn_video_thread(
     // answers a loss it cannot anchor with a keyframe instead. Said for each load.
     client.set_wave_heals(false);
     let cfg = SinkConfig {
-        stream_hz: client.mode().refresh_hz,
+        stream_hz: super::ahead::plain_hz(client.mode().refresh_hz),
         report_decode_latency: client.wants_decode_latency(),
         present_priority,
         hevc: codec == punktfunk_core::quic::CODEC_HEVC,

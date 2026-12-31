@@ -18,6 +18,7 @@ use std::ops::ControlFlow;
 use super::*;
 use crate::core::dial::Press;
 use crate::platform::webos::input::{WEBOS_EXIT_SCANCODE, WEBOS_HOME_SCANCODE};
+use crate::session::ahead::plain_hz;
 use pf_client_core::overlay_actions::{OverlayConfig, RingPlatform, SlotId};
 use pf_client_core::ring::{RingCommand, RingFacts, RingInput};
 use pf_client_core::shortcuts::{Action, Out, Phase};
@@ -791,8 +792,8 @@ pub(super) fn ring_facts(
         invert_scroll: c.invert_scroll(),
         pointer_granted: c.access_grants() & punktfunk_core::quic::GRANT_POINTER != 0,
         pad_type: pad_type.to_core(),
-        mode: (m.width, m.height, m.refresh_hz),
-        native_mode: (native.width, native.height, native.refresh_hz),
+        mode: (m.width, m.height, plain_hz(m.refresh_hz)),
+        native_mode: (native.width, native.height, plain_hz(native.refresh_hz)),
         ..RingFacts::default()
     }
 }
