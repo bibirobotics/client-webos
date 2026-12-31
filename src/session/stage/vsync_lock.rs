@@ -67,6 +67,10 @@ const DEFAULT_TARGET_US: i64 = 6_500;
 /// picture it has not taken by then. Filmed on a C1, breaks in the alternation per second: 5.4 at
 /// 4500 µs, 0.2 at 5500, 0.5 at 6500 and 1.2 at 7500.
 const DEFAULT_LIT_TARGET_US: i64 = 5_500;
+/// How much later a 60 fps game's pictures are fed in a 120 Hz stream. Captured on a C1 over eight
+/// connections, this is 1 ms less lag with no more pictures lost than at 4500 µs; 2 ms later loses three
+/// times as many. With a picture every refresh it makes some last two, so those keep the target.
+const SPACED_LATER_US: i64 = 1_000;
 /// Pictures the transit time and the hold are smoothed over.
 const SMOOTHING: i64 = 64;
 /// How far off its ideal time a slot may be, in hundredths of a refresh, before the cadence gives
@@ -187,6 +191,8 @@ pub(super) struct VsyncLock {
     running: bool,
     /// Whether the slots are every other refresh.
     lit: bool,
+    /// What the last picture's target was moved by, in µs.
+    later_us: i64,
     weight: WeightHold,
 }
 
@@ -196,6 +202,7 @@ impl VsyncLock {
             slots: Slots::default(),
             running: false,
             lit: false,
+            later_us: 0,
             weight: WeightHold::default(),
         };
         lock.set_refresh(refresh);
@@ -241,7 +248,10 @@ impl VsyncLock {
             return None;
         }
         let period = PERIOD_NS.load(Ordering::Relaxed).max(1);
-        let point = anchor + target_us(lit) * 1000;
+        let spaced = !lit && period < LIT_INTERVAL_NS && self.slots.spaced(period);
+        self.later_us = if spaced { SPACED_LATER_US } else { 0 };
+        let target = target_us(lit) + self.later_us;
+        let point = anchor + target * 1000;
         let grid = if lit {
             Grid::lit(point, period)
         } else {
@@ -251,11 +261,7 @@ impl VsyncLock {
         let arrived = now - queued_ns(received_ns);
         let (slot, moved) = self.slots.next(now, arrived, i64::try_from(pts_ns).ok()?, grid);
         let lead = if lit && moved { period * LIT_LEAD / 100 } else { 0 };
-        let wait = if !lit && period < LIT_INTERVAL_NS && self.slots.spaced(period) {
-            self.weight.delay_ns(bytes, target_us(lit))
-        } else {
-            0
-        };
+        let wait = if spaced { self.weight.delay_ns(bytes, target) } else { 0 };
         Some(Release {
             feed: shifted(at, slot - lead + wait - now)?,
             slot: shifted(at, slot - now)?,
@@ -273,7 +279,7 @@ impl VsyncLock {
         let (from, now) = (Instant::now(), monotonic_ns());
         let ahead = i64::try_from(at.saturating_duration_since(from).as_nanos()).unwrap_or(0);
         let behind = i64::try_from(from.saturating_duration_since(at).as_nanos()).unwrap_or(0);
-        let point = anchor + target_us(self.lit) * 1000;
+        let point = anchor + (target_us(self.lit) + self.later_us) * 1000;
         shifted(at, wrap(point - (now + ahead - behind), period)).unwrap_or(at)
     }
 
