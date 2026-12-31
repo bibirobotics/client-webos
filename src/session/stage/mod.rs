@@ -21,6 +21,7 @@ use crate::session::StreamStats;
 
 mod black_frame;
 mod parts;
+mod plain_rate;
 mod poc_bridge;
 mod recovery;
 mod timing;
@@ -475,6 +476,8 @@ impl VideoStage {
         if self.sink.is_dead() {
             return SinkResult::Dead;
         }
+        let plain = self.poc_bridge.as_ref().and_then(|_| plain_rate::at_plain_rate(au));
+        let au = plain.as_deref().unwrap_or(au);
         let bridges = match self.recovery.gate(&flags) {
             HoldGate::Feed => Vec::new(),
             // The real timeline just jumped over the lost frames — nothing about the accumulator

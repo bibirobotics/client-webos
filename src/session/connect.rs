@@ -436,6 +436,7 @@ pub fn connect(params: &ConnectParams, attempt: &ConnectAttempt) -> Result<Conne
         }
     };
 
+    let hevc = client.video_format().codec == punktfunk_core::quic::CODEC_HEVC;
     Ok(Connected {
         client,
         stop,
@@ -454,7 +455,9 @@ pub fn connect(params: &ConnectParams, attempt: &ConnectAttempt) -> Result<Conne
         audio_route: route,
         then_hz: match params.start_hz {
             Some(_) => Some(params.mode.refresh_hz),
-            None => super::ahead::then_hz(params.mode.refresh_hz),
+            // Only H.265 has its header put back to the plain rate (`stage::plain_rate`).
+            None if hevc => super::ahead::then_hz(params.mode.refresh_hz),
+            None => None,
         },
     })
 }

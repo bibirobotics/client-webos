@@ -263,7 +263,7 @@ fn rebase(
     Ok(())
 }
 
-fn unescape(raw: &[u8]) -> Vec<u8> {
+pub(super) fn unescape(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let mut zeros = 0;
     for &byte in raw {
@@ -277,7 +277,7 @@ fn unescape(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn escape(rbsp: &[u8], out: &mut Vec<u8>) {
+pub(super) fn escape(rbsp: &[u8], out: &mut Vec<u8>) {
     let mut zeros = 0;
     for &byte in rbsp {
         if zeros >= 2 && byte <= 3 {
