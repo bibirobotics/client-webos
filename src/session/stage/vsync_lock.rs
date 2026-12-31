@@ -48,10 +48,14 @@ use crate::session::boost;
 const FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_phase";
 /// The least hold in µs for pictures at least [`SPACED`] apart; no file: 0. `off`: the hold may go
 /// [`SLACK_NS`] below 0. Read like [`FILE`]. The hold drifts through its whole range with the clocks,
-/// and near 0 jitter alone makes pictures late; but all of it is input lag.
+/// and near 0 jitter alone makes pictures late; but all of it is input lag. Below 0, a picture that is
+/// only just late for a slot goes out at once for that refresh rather than wait for the next: the range
+/// is lower by as much, and so is the mean hold.
 const MARGIN_FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/vsync_margin";
 /// Past this the hold could reach a 60 fps game's next picture.
 const MARGIN_MAX_US: i64 = 6_000;
+/// Past this a picture at the bottom of the range misses the refresh of an early target phase.
+const MARGIN_MIN_US: i64 = -4_000;
 // The jail mounts `/sys/devices`, not `/sys/class/graphics`.
 const VSYNC_EVENT: &str = "/sys/devices/virtual/graphics/fb0/vsync_event";
 const POLL: Duration = Duration::from_millis(250);
@@ -579,7 +583,7 @@ fn measured_period(span: i64, nominal: i64) -> Option<i64> {
 fn parse_margin(content: &str) -> i64 {
     match content.trim() {
         "off" => 0,
-        text => text.parse::<i64>().unwrap_or(0).clamp(0, MARGIN_MAX_US) * 1000 + SLACK_NS,
+        text => text.parse::<i64>().unwrap_or(0).clamp(MARGIN_MIN_US, MARGIN_MAX_US) * 1000 + SLACK_NS,
     }
 }
 
@@ -666,7 +670,8 @@ mod tests {
         assert_eq!(parse_margin("off\n"), 0);
         assert_eq!(parse_margin(""), 1_000_000);
         assert_eq!(parse_margin("0"), 1_000_000);
-        assert_eq!(parse_margin("-3"), 1_000_000);
+        assert_eq!(parse_margin("-2000"), -1_000_000);
+        assert_eq!(parse_margin("-90000"), -3_000_000);
         assert_eq!(parse_margin("3000\n"), 4_000_000);
         assert_eq!(parse_margin("90000"), 7_000_000);
     }
@@ -761,6 +766,7 @@ mod tests {
         for (apart, margin, least, most) in [
             (2, asked, 2_900_000, 13_500_000),
             (2, 0, -1_100_000, 9_500_000),
+            (2, parse_margin("-2000"), -2_100_000, 8_500_000),
             (1, asked, -1_100_000, 9_500_000),
         ] {
             let mut slots = Slots::default();
