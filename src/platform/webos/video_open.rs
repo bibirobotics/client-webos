@@ -7,6 +7,9 @@
 
 /// The most the output and the decoder of one load open apart. An older load's are further away.
 const SAME_LOAD_SECS: f64 = 0.5;
+/// The same where the output came first: the decoder waits for the first picture, which took a host
+/// 1.8 s once.
+const EARLY_LOAD_SECS: f64 = 3.0;
 
 /// `syslog(2)`: read what the log holds, and leave it there.
 const SYSLOG_ACTION_READ_ALL: libc::c_int = 3;
@@ -54,7 +57,7 @@ fn opening_in(log: &str) -> Option<Opening> {
         }
     }
     let ((output, hfr_off), decoder) = (output?, decoder?);
-    if (output - decoder).abs() > SAME_LOAD_SECS {
+    if output - decoder > SAME_LOAD_SECS || decoder - output > EARLY_LOAD_SECS {
         return None;
     }
     Some(if hfr_off && output < decoder {
@@ -91,6 +94,12 @@ mod tests {
     #[test]
     fn output_before_the_decoder_is_early() {
         let log = output("8570.232042", "off") + &decoder("8570.250615");
+        assert_eq!(opening_in(&log), Some(Opening::Early));
+    }
+
+    #[test]
+    fn output_long_before_the_first_picture_is_early() {
+        let log = output("8237.887408", "off") + &decoder("8239.660570");
         assert_eq!(opening_in(&log), Some(Opening::Early));
     }
 
