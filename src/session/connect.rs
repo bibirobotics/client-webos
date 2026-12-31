@@ -207,24 +207,6 @@ fn codec_bit(pref: CodecPref) -> u8 {
     }
 }
 
-/// Bench: this file in the app directory holds the slices to ask for per H.264/HEVC picture. The
-/// host then sends each slice as it leaves the encoder, not the whole picture at the end.
-/// Absent or under 2 asks for one slice: not every TV decoder takes several.
-const SLICES_FILE: &str = "/media/developer/apps/usr/palm/applications/io.unom.punktfunk.client-webos/slices";
-
-/// The slices per picture to ask for, 0 to leave the host's single one.
-fn slices_wanted() -> u8 {
-    std::fs::read_to_string(SLICES_FILE).map_or(0, |content| slices_for(&content))
-}
-
-/// 32 is the most a host honours.
-fn slices_for(content: &str) -> u8 {
-    match content.trim().parse() {
-        Ok(n @ 2..=32) => n,
-        _ => 0,
-    }
-}
-
 /// What this client advertises on the wire, clamped to what the TV can actually decode.
 struct Negotiated {
     audio_channels: u8,
@@ -345,10 +327,6 @@ fn dial(params: &ConnectParams, negotiated: &Negotiated) -> Result<NativeClient>
         refresh_hz: params.start_hz.unwrap_or(params.mode.refresh_hz),
         ..params.mode
     };
-    let slices = slices_wanted();
-    if slices > 0 {
-        tracing::info!(slices, "video: asking for sliced pictures");
-    }
     NativeClient::connect(punktfunk_core::client::ConnectParams {
         compositor: params.compositor,
         // Session-default pad kind; this client drives one pad (index 0), so it equals a
@@ -360,8 +338,7 @@ fn dial(params: &ConnectParams, negotiated: &Negotiated) -> Result<NativeClient>
             params.start_hz.is_some(),
             || over_usb2_adapter(&params.host, params.port),
         ),
-        video_caps: negotiated.video_caps | if slices > 0 { quic::VIDEO_CAP_MULTI_SLICE } else { 0 },
-        slices,
+        video_caps: negotiated.video_caps,
         // Requested only: `AudioPlayer::new` is built from the RESOLVED `client.audio_channels`.
         audio_channels: negotiated.audio_channels,
         // libopus here decodes either coupling, and NDL's plane takes only this one. A host that
@@ -489,15 +466,6 @@ pub fn connect(params: &ConnectParams, attempt: &ConnectAttempt) -> Result<Conne
 mod tests {
     use super::*;
     use crate::core::caps::VideoCaps;
-
-    #[test]
-    fn slices_are_asked_for_only_past_one() {
-        assert_eq!(slices_for("4\n"), 4);
-        assert_eq!(slices_for("32"), 32);
-        for none in ["", "0", "1", "33", "-4", "x"] {
-            assert_eq!(slices_for(none), 0, "{none:?}");
-        }
-    }
 
     #[test]
     fn a_slower_stream_asks_for_its_share_of_the_bitrate() {
